@@ -25,6 +25,16 @@ constexpr Packet request(Byte feature, Byte function, Byte software_id, std::spa
     return packet;
 }
 
+constexpr std::array<Byte, 5> set_reporting_params(Cid cid, bool divert) {
+    return {
+        static_cast<Byte>(cid >> 8),
+        static_cast<Byte>(cid & 0xFF),
+        static_cast<Byte>(divert ? 3 : 2),
+        0,
+        0,
+    };
+}
+
 enum class Reply { unrelated, success, device_error };
 
 constexpr Reply classify(const Packet& packet, Byte feature, Byte function_address) {
@@ -55,21 +65,41 @@ using Snapshot = std::array<Reporting, targets.size()>;
 // Mark writes before issuing them. A timeout can still mean firmware applied the request.
 class ReportingPlan {
 public:
-    explicit ReportingPlan(Snapshot baseline) : baseline_(baseline) {}
+    explicit constexpr ReportingPlan(Snapshot baseline) : baseline_(baseline) {}
 
-    bool has_unarmed() const { return attempted_ < baseline_.size(); }
-    Reporting next_to_arm() { return baseline_[attempted_++]; }
-    bool has_to_restore() const { return attempted_ != 0; }
-    Reporting next_to_restore() { return baseline_[--attempted_]; }
+    constexpr bool has_unarmed() const { return attempted_ < baseline_.size(); }
+    constexpr Reporting next_to_arm() { return baseline_[attempted_++]; }
+    constexpr bool has_to_restore() const { return attempted_ != 0; }
+    constexpr Reporting next_to_restore() { return baseline_[--attempted_]; }
+    constexpr std::size_t armed_count() const { return attempted_; }
 
 private:
     Snapshot baseline_;
     std::size_t attempted_{};
 };
 
+// Adaptive retry schedule for transient Bluetooth GATT bring-up races.
+class RetryBackoff {
+public:
+    static constexpr std::array<std::uint32_t, 6> delays_ms{50, 100, 150, 250, 500, 1000};
+
+    constexpr std::uint32_t next_ms() {
+        const auto ms = delays_ms[index_];
+        if (index_ + 1 < delays_ms.size()) ++index_;
+        return ms;
+    }
+
+    constexpr void reset() { index_ = 0; }
+
+private:
+    std::size_t index_{};
+};
+
 class Buttons {
 public:
     explicit constexpr Buttons(Byte feature) : feature_(feature) {}
+
+    constexpr void reset() { held_ = 0; }
 
     // Returns newly pressed target CIDs in the order reported by the device, then zero padding.
     constexpr std::array<Cid, targets.size()> update(const Packet& packet) {

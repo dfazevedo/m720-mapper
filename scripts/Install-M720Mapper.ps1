@@ -37,10 +37,11 @@ foreach ($path in @($folder) + @($oldFiles)) {
 
 $current = @(Get-CimInstance Win32_Process -Filter "Name='M720Mapper.exe'" |
     Where-Object { $_.SessionId -eq (Get-Process -Id $PID).SessionId })
-if ($current.Count -gt 1 -or ($current.Count -eq 1 -and $current[0].ExecutablePath -ne $installed)) {
+$isSandboxInstall = ($current.Count -eq 1 -and $current[0].ExecutablePath -like '*\AppData\Local\Packages\*\LocalCache\Local\M720Mapper\M720Mapper.exe')
+if ($current.Count -gt 1 -or ($current.Count -eq 1 -and $current[0].ExecutablePath -ne $installed -and !$isSandboxInstall)) {
     throw 'Stop the other M720 Mapper instance gracefully before installing.'
 }
-if ($current.Count -eq 1 -and !$previousRun) {
+if ($current.Count -eq 1 -and !$previousRun -and !$isSandboxInstall) {
     throw 'An existing Mapper is running without a recognized startup entry. Stop it before installing.'
 }
 
@@ -66,7 +67,8 @@ if ($current.Count -eq 1) {
         if (!(Test-Path -LiteralPath $legacyStop)) { throw 'The legacy graceful-stop helper is missing.' }
         $exit = Invoke-MapperCommand $legacyStop ''
     } else {
-        $exit = Invoke-MapperCommand $installed '--stop'
+        $stopExe = if ($isSandboxInstall) { $current[0].ExecutablePath } else { $installed }
+        $exit = Invoke-MapperCommand $stopExe '--stop'
     }
     if ($exit -ne 0) { throw "Graceful stop failed with code $exit. Installation not changed." }
     Wait-OldProcess $previousProcess

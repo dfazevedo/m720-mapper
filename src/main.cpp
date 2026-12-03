@@ -1,51 +1,112 @@
 #include "core.hpp"
 
 #include <sddl.h>
-#include <shellapi.h>
-#include <winrt/base.h>
 
 #include <array>
 #include <charconv>
-#include <filesystem>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <format>
-#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 using m720::Log;
-namespace fs = std::filesystem;
-constexpr wchar_t transport_mutex[] = L"Local\\M720Mapper-B015"; // interoperates with the previous mapper
-constexpr std::uintmax_t log_limit = 1024 * 1024;
+constexpr wchar_t transport_mutex[] = L"Local\\M720Mapper-B015"; // interoperates with previous mappers
+constexpr std::uint64_t log_limit = 1024 * 1024;
 constexpr DWORD shutdown_timeout = 45000;
+
+class UniqueHandle {
+public:
+    UniqueHandle() = default;
+    explicit UniqueHandle(HANDLE handle) noexcept
+        : handle_(handle == INVALID_HANDLE_VALUE ? nullptr : handle) {}
+    ~UniqueHandle() { reset(); }
+
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
+
+    UniqueHandle(UniqueHandle&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+    UniqueHandle& operator=(UniqueHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    HANDLE get() const noexcept { return handle_; }
+    HANDLE* put() noexcept {
+        reset();
+        return &handle_;
+    }
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    void reset(HANDLE handle = nullptr) noexcept {
+        if (handle_) CloseHandle(handle_);
+        handle_ = (handle == INVALID_HANDLE_VALUE) ? nullptr : handle;
+    }
+
+private:
+    HANDLE handle_{};
+};
 
 struct LocalMemory {
     HLOCAL pointer{};
     ~LocalMemory() { if (pointer) LocalFree(pointer); }
 };
 
+[[noreturn]] void throw_win32(DWORD error, std::string_view operation) {
+    throw std::runtime_error(std::format("{} failed (Win32 error {}).", operation, error));
+}
+
+void check_bool(BOOL ok, std::string_view operation) {
+    if (!ok) throw_win32(GetLastError(), operation);
+}
+
+std::wstring utf8_to_wide(std::string_view text) {
+    if (text.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), needed);
+    return out;
+}
+
+std::string wide_to_utf8(std::wstring_view text) {
+    if (text.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
 class InstanceSecurity {
 public:
     InstanceSecurity() {
-        winrt::handle token;
-        winrt::check_bool(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token.put()));
+        UniqueHandle token;
+        check_bool(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token.put()), "OpenProcessToken");
         DWORD bytes{};
         GetTokenInformation(token.get(), TokenUser, nullptr, 0, &bytes);
-        if (!bytes) winrt::throw_last_error();
+        if (!bytes) throw_win32(GetLastError(), "GetTokenInformation");
         std::vector<std::max_align_t> buffer((bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
-        winrt::check_bool(GetTokenInformation(token.get(), TokenUser, buffer.data(), bytes, &bytes));
+        check_bool(GetTokenInformation(token.get(), TokenUser, buffer.data(), bytes, &bytes), "GetTokenInformation");
         const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
         PWSTR sid{};
-        winrt::check_bool(ConvertSidToStringSidW(user->User.Sid, &sid));
+        check_bool(ConvertSidToStringSidW(user->User.Sid, &sid), "ConvertSidToStringSidW");
         const LocalMemory sid_memory{sid};
         prefix_ = std::wstring(L"Local\\M720Mapper.Native.") + sid;
         const auto sddl = std::wstring(L"D:P(A;;GA;;;") + sid + L")";
         PSECURITY_DESCRIPTOR descriptor{};
-        winrt::check_bool(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
-            &descriptor, nullptr));
+        check_bool(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr), "ConvertStringSecurityDescriptor");
         descriptor_.pointer = descriptor;
         attributes_.lpSecurityDescriptor = descriptor;
     }
@@ -59,21 +120,23 @@ private:
     std::wstring prefix_;
 };
 
-fs::path app_directory() {
+std::wstring app_directory() {
     const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
-    if (!size) winrt::throw_last_error();
+    if (!size) throw_win32(GetLastError(), "GetEnvironmentVariableW(LOCALAPPDATA)");
     std::wstring value(size, L'\0');
     const auto count = GetEnvironmentVariableW(L"LOCALAPPDATA", value.data(), size);
-    if (!count || count >= size) winrt::throw_last_error();
+    if (!count || count >= size) throw_win32(GetLastError(), "GetEnvironmentVariableW(LOCALAPPDATA)");
     value.resize(count);
-    return fs::path(value) / L"M720Mapper";
+    if (!value.empty() && value.back() != L'\\' && value.back() != L'/') value.push_back(L'\\');
+    value += L"M720Mapper";
+    return value;
 }
 
 std::string time_stamp() {
     SYSTEMTIME time{};
     GetLocalTime(&time);
-    return std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", time.wYear, time.wMonth, time.wDay,
-        time.wHour, time.wMinute, time.wSecond);
+    return std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond);
 }
 
 void console(std::string_view message, DWORD stream = STD_OUTPUT_HANDLE) {
@@ -82,8 +145,8 @@ void console(std::string_view message, DWORD stream = STD_OUTPUT_HANDLE) {
     DWORD ignored{};
     DWORD mode{};
     if (GetConsoleMode(handle, &mode)) {
-        const auto line = winrt::to_hstring(std::string(message) + "\r\n");
-        WriteConsoleW(handle, line.c_str(), line.size(), &ignored, nullptr);
+        const auto line = utf8_to_wide(std::string(message) + "\r\n");
+        WriteConsoleW(handle, line.c_str(), static_cast<DWORD>(line.size()), &ignored, nullptr);
     } else {
         const auto line = std::string(message) + "\r\n";
         WriteFile(handle, line.data(), static_cast<DWORD>(line.size()), &ignored, nullptr);
@@ -92,30 +155,37 @@ void console(std::string_view message, DWORD stream = STD_OUTPUT_HANDLE) {
 
 class FileLogger {
 public:
-    explicit FileLogger(fs::path path, bool echo) : path_(std::move(path)), echo_(echo) {}
+    FileLogger(std::wstring directory, std::wstring filename, bool echo)
+        : directory_(std::move(directory)), path_(directory_ + L"\\" + filename), echo_(echo) {}
 
     void write(std::string_view message) {
         std::scoped_lock lock(mutex_);
         if (echo_) console(message);
         const auto line = time_stamp() + " " + std::string(message) + "\r\n";
-        std::error_code error;
-        fs::create_directories(path_.parent_path(), error);
-        if (error) return;
-        const auto size = fs::file_size(path_, error);
-        if (!error && size + line.size() > log_limit) {
-            auto previous = path_;
-            previous += L".1";
-            fs::remove(previous, error);
-            if (error) return;
-            fs::rename(path_, previous, error);
-            if (error) return;
+
+        CreateDirectoryW(directory_.c_str(), nullptr);
+
+        WIN32_FILE_ATTRIBUTE_DATA attrs{};
+        if (GetFileAttributesExW(path_.c_str(), GetFileExInfoStandard, &attrs)) {
+            const std::uint64_t size = (static_cast<std::uint64_t>(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+            if (size + line.size() > log_limit) {
+                const auto previous = path_ + L".1";
+                MoveFileExW(path_.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
         }
-        std::ofstream file(path_, std::ios::binary | std::ios::app);
-        if (file) file.write(line.data(), static_cast<std::streamsize>(line.size()));
+
+        UniqueHandle file(CreateFileW(
+            path_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (file) {
+            DWORD written{};
+            WriteFile(file.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        }
     }
 
 private:
-    fs::path path_;
+    std::wstring directory_;
+    std::wstring path_;
     bool echo_;
     std::mutex mutex_;
 };
@@ -124,7 +194,7 @@ class MutexLease {
 public:
     explicit MutexLease(HANDLE mutex) : mutex_(mutex) {
         const auto result = WaitForSingleObject(mutex_, 0);
-        if (result == WAIT_FAILED) winrt::throw_last_error();
+        if (result == WAIT_FAILED) throw_win32(GetLastError(), "WaitForSingleObject(mutex)");
         owned_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
     }
     ~MutexLease() { if (owned_) ReleaseMutex(mutex_); }
@@ -134,36 +204,36 @@ private:
     bool owned_{};
 };
 
-winrt::handle ipc_event(InstanceSecurity& security, std::wstring_view name) {
-    winrt::handle result{CreateEventW(security.attributes(), TRUE, FALSE, security.name(name).c_str())};
-    winrt::check_bool(static_cast<bool>(result));
-    winrt::check_bool(ResetEvent(result.get()));
+UniqueHandle ipc_event(InstanceSecurity& security, std::wstring_view name) {
+    UniqueHandle result(CreateEventW(security.attributes(), TRUE, FALSE, security.name(name).c_str()));
+    check_bool(static_cast<BOOL>(static_cast<bool>(result)), "CreateEventW");
+    check_bool(ResetEvent(result.get()), "ResetEvent");
     return result;
 }
 
-winrt::handle open_ipc_event(const InstanceSecurity& security, std::wstring_view name, DWORD rights) {
-    winrt::handle result{OpenEventW(rights, FALSE, security.name(name).c_str())};
-    if (!result && GetLastError() != ERROR_FILE_NOT_FOUND) winrt::throw_last_error();
+UniqueHandle open_ipc_event(const InstanceSecurity& security, std::wstring_view name, DWORD rights) {
+    UniqueHandle result(OpenEventW(rights, FALSE, security.name(name).c_str()));
+    if (!result && GetLastError() != ERROR_FILE_NOT_FOUND) throw_win32(GetLastError(), "OpenEventW");
     return result;
 }
 
-winrt::handle open_transport_mutex() {
-    winrt::handle result{CreateMutexW(nullptr, FALSE, transport_mutex)};
-    winrt::check_bool(static_cast<bool>(result));
+UniqueHandle open_transport_mutex() {
+    UniqueHandle result(CreateMutexW(nullptr, FALSE, transport_mutex));
+    check_bool(static_cast<BOOL>(static_cast<bool>(result)), "CreateMutexW");
     return result;
 }
 
 int resident(bool echo) {
     InstanceSecurity security;
-    winrt::handle instance{CreateMutexW(security.attributes(), FALSE, security.name(L"instance").c_str())};
-    winrt::check_bool(static_cast<bool>(instance));
+    UniqueHandle instance(CreateMutexW(security.attributes(), FALSE, security.name(L"instance").c_str()));
+    check_bool(static_cast<BOOL>(static_cast<bool>(instance)), "CreateMutexW");
     const MutexLease owner(instance.get());
     if (!owner) {
         if (echo) console("M720 Mapper is already running.");
         return 0;
     }
 
-    FileLogger logger(app_directory() / L"Mapper.log", echo);
+    FileLogger logger(app_directory(), L"Mapper.log", echo);
     const Log log = [&logger](std::string_view message) { logger.write(message); };
     auto transport = open_transport_mutex();
     const MutexLease transport_owner(transport.get());
@@ -181,8 +251,6 @@ int resident(bool echo) {
         m720::run_mapper(stop.get(), active.get(), waiting.get(), log);
         SetEvent(finished.get());
         return 0;
-    } catch (const winrt::hresult_error& ex) {
-        log(winrt::to_string(ex.message()));
     } catch (const std::exception& ex) {
         log(ex.what());
     }
@@ -192,9 +260,9 @@ int resident(bool echo) {
 
 int status_or_stop(bool stop_requested) {
     InstanceSecurity security;
-    winrt::handle instance{OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, security.name(L"instance").c_str())};
+    UniqueHandle instance(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, security.name(L"instance").c_str()));
     if (!instance) {
-        if (GetLastError() != ERROR_FILE_NOT_FOUND) winrt::throw_last_error();
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) throw_win32(GetLastError(), "OpenMutexW");
         console("M720 Mapper is stopped in this session.");
         return stop_requested ? 0 : 3;
     }
@@ -230,11 +298,11 @@ int status_or_stop(bool stop_requested) {
         console("M720 Mapper already stopped.");
         return 0;
     }
-    winrt::check_bool(SetEvent(stop.get()));
+    check_bool(SetEvent(stop.get()), "SetEvent(stop)");
     const std::array completions{finished.get(), failed.get()};
-    const auto result = WaitForMultipleObjects(static_cast<DWORD>(completions.size()), completions.data(),
-        FALSE, shutdown_timeout);
-    if (result == WAIT_FAILED) winrt::throw_last_error();
+    const auto result = WaitForMultipleObjects(
+        static_cast<DWORD>(completions.size()), completions.data(), FALSE, shutdown_timeout);
+    if (result == WAIT_FAILED) throw_win32(GetLastError(), "WaitForMultipleObjects");
     if (result == WAIT_OBJECT_0) {
         console("M720 Mapper stopped gracefully.");
         return 0;
@@ -248,17 +316,18 @@ int status_or_stop(bool stop_requested) {
 }
 
 int listen_seconds(const wchar_t* value) {
-    const auto text = winrt::to_string(value);
+    const auto text = wide_to_utf8(value);
     int seconds{};
     const auto end = text.data() + text.size();
     const auto result = std::from_chars(text.data(), end, seconds);
-    if (result.ec != std::errc{} || result.ptr != end || seconds < 1 || seconds > 120)
+    if (result.ec != std::errc{} || result.ptr != end || seconds < 1 || seconds > 120) {
         throw std::invalid_argument("Listen duration must be an integer from 1 to 120 seconds.");
+    }
     return seconds;
 }
 
 int cli(int argc, wchar_t** argv) {
-    if (argc == 1) return resident(false);
+    if (argc <= 1) return resident(false);
     const std::wstring_view command(argv[1]);
     if (argc > (command == L"--listen" ? 3 : 2)) throw std::invalid_argument("Unexpected arguments. Use --help.");
 
@@ -292,9 +361,9 @@ int cli(int argc, wchar_t** argv) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    int argc{};
-    auto** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    const LocalMemory arguments{argv};
+    // Use MSVC CRT's pre-parsed __argc/__wargv to avoid loading Shell32.dll (~8 MB).
+    const int argc = __argc;
+    wchar_t** const argv = __wargv;
     if (!argv) return 2;
     if (argc > 1) {
         // The console inherits redirections when launched through PowerShell or a script.
@@ -302,8 +371,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     try {
         return cli(argc, argv);
-    } catch (const winrt::hresult_error& ex) {
-        console(winrt::to_string(ex.message()), STD_ERROR_HANDLE);
     } catch (const std::exception& ex) {
         console(ex.what(), STD_ERROR_HANDLE);
     }
