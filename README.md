@@ -6,6 +6,8 @@ Native Windows x64 mapper for the Logitech M720 Triathlon paired via Bluetooth L
 
 Logitech manufactures the M720 Triathlon mouse. M720 Mapper is an independent project with no affiliation to Logitech.
 
+Technical review documents in Brazilian Portuguese cover the [architecture](docs/ARCHITECTURE.md) and [build, measurements, and pending validation](docs/REVIEW.md).
+
 | Button | Shortcut |
 | --- | --- |
 | Forward | Ctrl+C |

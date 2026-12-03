@@ -6,6 +6,8 @@ Remapeador nativo para Windows x64 e Logitech M720 Triathlon pareado via Bluetoo
 
 A Logitech fabrica o mouse M720 Triathlon. O M720 Mapper é um projeto independente, sem afiliação com a Logitech.
 
+Para revisão técnica, consulte a [arquitetura](docs/ARCHITECTURE.md) e o [guia de build, medições e validações pendentes](docs/REVIEW.md).
+
 | Botão | Atalho |
 | --- | --- |
 | Avançar | Ctrl+C |
