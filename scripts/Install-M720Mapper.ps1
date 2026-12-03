@@ -137,8 +137,10 @@ catch {
         }
     }
     if ($current.Count -eq 1) {
-        $restore = if ($previousRun -eq $legacyValue) { $legacyLauncher } else { $installed }
-        Start-Process -FilePath $restore -WorkingDirectory $folder -WindowStyle Hidden
+        $restore = if ($previousRun -eq $legacyValue) { $legacyLauncher } elseif ($isSandboxInstall) { $current[0].ExecutablePath } else { $installed }
+        if (Test-Path -LiteralPath $restore) {
+            Start-Process -FilePath $restore -WorkingDirectory (Split-Path $restore -Parent) -WindowStyle Hidden
+        }
     }
     throw $failure
 }

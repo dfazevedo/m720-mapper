@@ -326,6 +326,130 @@ int listen_seconds(const wchar_t* value) {
     return seconds;
 }
 
+constexpr wchar_t run_key_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t run_value_name[] = L"M720Mapper";
+
+std::wstring current_executable_path() {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (!len) throw_win32(GetLastError(), "GetModuleFileNameW");
+        if (len < path.size()) {
+            path.resize(len);
+            return path;
+        }
+        path.resize(path.size() * 2);
+    }
+}
+
+bool paths_equal_ci(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        wchar_t ca = a[i] >= L'A' && a[i] <= L'Z' ? static_cast<wchar_t>(a[i] + (L'a' - L'A')) : a[i];
+        wchar_t cb = b[i] >= L'A' && b[i] <= L'Z' ? static_cast<wchar_t>(b[i] + (L'a' - L'A')) : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+int install_self() {
+    const auto dir = app_directory();
+    const auto dest = dir + L"\\M720Mapper.exe";
+    const auto src = current_executable_path();
+
+    // Gracefully stop any running instance in this session first.
+    const int stop_rc = status_or_stop(true);
+    if (stop_rc != 0) {
+        console("Could not stop existing M720 Mapper instance.", STD_ERROR_HANDLE);
+        return 2;
+    }
+    Sleep(250);
+
+    CreateDirectoryW(dir.c_str(), nullptr);
+    if (!paths_equal_ci(src, dest)) {
+        // Retry briefly in case the stopped process is still releasing its image mapping.
+        BOOL copied = FALSE;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            copied = CopyFileW(src.c_str(), dest.c_str(), FALSE);
+            if (copied) break;
+            Sleep(150);
+        }
+        check_bool(copied, "CopyFileW");
+    }
+
+    // Register per-user startup in HKCU Run (no admin privileges required).
+    HKEY key{};
+    const LSTATUS open_res = RegCreateKeyExW(
+        HKEY_CURRENT_USER, run_key_path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (open_res != ERROR_SUCCESS) throw_win32(static_cast<DWORD>(open_res), "RegCreateKeyExW");
+    const std::wstring quoted = L"\"" + dest + L"\"";
+    const LSTATUS set_res = RegSetValueExW(
+        key, run_value_name, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(quoted.c_str()),
+        static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    if (set_res != ERROR_SUCCESS) throw_win32(static_cast<DWORD>(set_res), "RegSetValueExW");
+
+    // Launch the installed resident process hidden.
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmdline = quoted;
+    check_bool(CreateProcessW(
+        dest.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir.c_str(), &si, &pi), "CreateProcessW");
+    CloseHandle(pi.hThread);
+    UniqueHandle proc(pi.hProcess);
+
+    // Wait briefly until active (0) or waiting (1).
+    const ULONGLONG deadline = GetTickCount64() + 15000;
+    while (GetTickCount64() < deadline) {
+        if (WaitForSingleObject(proc.get(), 200) == WAIT_OBJECT_0) {
+            console("Installed M720 Mapper exited unexpectedly. See Mapper.log.", STD_ERROR_HANDLE);
+            return 2;
+        }
+        InstanceSecurity security;
+        auto active = open_ipc_event(security, L"active", SYNCHRONIZE);
+        if (active && WaitForSingleObject(active.get(), 0) == WAIT_OBJECT_0) {
+            console(std::format("Installed and active at {} (PID {}). Startup enabled.", wide_to_utf8(dest), pi.dwProcessId));
+            return 0;
+        }
+        auto waiting = open_ipc_event(security, L"waiting", SYNCHRONIZE);
+        if (waiting && WaitForSingleObject(waiting.get(), 0) == WAIT_OBJECT_0) {
+            console(std::format("Installed and waiting for M720 at {} (PID {}). Startup enabled.", wide_to_utf8(dest), pi.dwProcessId));
+            return 0;
+        }
+    }
+    console(std::format("Installed at {} (PID {}), still initializing. Startup enabled.", wide_to_utf8(dest), pi.dwProcessId));
+    return 0;
+}
+
+int uninstall_self() {
+    const int stop_rc = status_or_stop(true);
+    if (stop_rc != 0) return 2;
+
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, run_key_path, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, run_value_name);
+        RegCloseKey(key);
+    }
+
+    const auto dest = app_directory() + L"\\M720Mapper.exe";
+    const auto src = current_executable_path();
+    if (!paths_equal_ci(src, dest)) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (DeleteFileW(dest.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+            Sleep(150);
+        }
+        console("M720 Mapper uninstalled and startup entry removed.");
+    } else {
+        console("M720 Mapper stopped and startup entry removed. You may now delete M720Mapper.exe.");
+    }
+    return 0;
+}
+
 int cli(int argc, wchar_t** argv) {
     if (argc <= 1) return resident(false);
     const std::wstring_view command(argv[1]);
@@ -333,6 +457,8 @@ int cli(int argc, wchar_t** argv) {
 
     if (command == L"--help") {
         console("M720Mapper.exe            Run hidden. Use --stop to stop.");
+        console("M720Mapper.exe --install  Install to %LOCALAPPDATA%\\M720Mapper, enable startup, and start.");
+        console("M720Mapper.exe --uninstall Stop, disable startup, and remove installed executable.");
         console("M720Mapper.exe --run      Run now and print log messages.");
         console("M720Mapper.exe --status   Show status for this user and session.");
         console("M720Mapper.exe --stop     Restore reporting and stop gracefully.");
@@ -341,6 +467,8 @@ int cli(int argc, wchar_t** argv) {
         console("M720Mapper.exe --listen [seconds]  Listen for already-diverted buttons (1-120, default 30).");
         return 0;
     }
+    if (command == L"--install") return install_self();
+    if (command == L"--uninstall") return uninstall_self();
     if (command == L"--run") return resident(true);
     if (command == L"--status") return status_or_stop(false);
     if (command == L"--stop") return status_or_stop(true);

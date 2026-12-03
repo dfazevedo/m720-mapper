@@ -608,28 +608,31 @@ public:
         DEVPROP_BOOLEAN dev_true = DEVPROP_TRUE;
         DEVPROP_BOOLEAN dev_false = DEVPROP_FALSE;
 
-        std::array<DEVPROP_FILTER_EXPRESSION, 5> filters{};
-        filters[0].Operator = DEVPROP_OPERATOR_EQUALS;
-        filters[0].Property.CompKey = {prop_aep_protocol_id, DEVPROP_STORE_SYSTEM, nullptr};
-        filters[0].Property.Type = DEVPROP_TYPE_GUID;
-        filters[0].Property.BufferSize = sizeof(proto);
-        filters[0].Property.Buffer = &proto;
+        std::array<DEVPROP_FILTER_EXPRESSION, 7> filters{};
+        filters[0].Operator = DEVPROP_OPERATOR_AND_OPEN;
 
-        filters[1].Operator = DEVPROP_OPERATOR_OR_OPEN;
+        filters[1].Operator = DEVPROP_OPERATOR_EQUALS;
+        filters[1].Property.CompKey = {prop_aep_protocol_id, DEVPROP_STORE_SYSTEM, nullptr};
+        filters[1].Property.Type = DEVPROP_TYPE_GUID;
+        filters[1].Property.BufferSize = sizeof(proto);
+        filters[1].Property.Buffer = &proto;
 
-        filters[2].Operator = DEVPROP_OPERATOR_EQUALS;
-        filters[2].Property.CompKey = {prop_aep_is_paired, DEVPROP_STORE_SYSTEM, nullptr};
-        filters[2].Property.Type = DEVPROP_TYPE_BOOLEAN;
-        filters[2].Property.BufferSize = sizeof(dev_true);
-        filters[2].Property.Buffer = &dev_true;
+        filters[2].Operator = DEVPROP_OPERATOR_OR_OPEN;
 
         filters[3].Operator = DEVPROP_OPERATOR_EQUALS;
-        filters[3].Property.CompKey = {prop_aep_ble_issue_inquiry, DEVPROP_STORE_SYSTEM, nullptr};
+        filters[3].Property.CompKey = {prop_aep_is_paired, DEVPROP_STORE_SYSTEM, nullptr};
         filters[3].Property.Type = DEVPROP_TYPE_BOOLEAN;
-        filters[3].Property.BufferSize = sizeof(dev_false);
-        filters[3].Property.Buffer = &dev_false;
+        filters[3].Property.BufferSize = sizeof(dev_true);
+        filters[3].Property.Buffer = &dev_true;
 
-        filters[4].Operator = DEVPROP_OPERATOR_OR_CLOSE;
+        filters[4].Operator = DEVPROP_OPERATOR_EQUALS;
+        filters[4].Property.CompKey = {prop_aep_ble_issue_inquiry, DEVPROP_STORE_SYSTEM, nullptr};
+        filters[4].Property.Type = DEVPROP_TYPE_BOOLEAN;
+        filters[4].Property.BufferSize = sizeof(dev_false);
+        filters[4].Property.Buffer = &dev_false;
+
+        filters[5].Operator = DEVPROP_OPERATOR_OR_CLOSE;
+        filters[6].Operator = DEVPROP_OPERATOR_AND_CLOSE;
 
         const auto hr = api_.create(
             DevObjectTypeAEP,
