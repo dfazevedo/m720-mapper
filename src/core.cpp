@@ -28,7 +28,8 @@ namespace {
 
 using namespace hidpp;
 
-constexpr DWORD reply_ms_fast = 1200;
+constexpr DWORD reply_ms_fast_first = 250;
+constexpr DWORD reply_ms_fast = 600;
 constexpr DWORD reply_ms_cold = 2500;
 constexpr DWORD waking_verify_ms = 5000;
 constexpr auto more_data = HRESULT_FROM_WIN32(ERROR_MORE_DATA);
@@ -863,6 +864,7 @@ struct DeviceCache {
     BTH_LE_GATT_CHARACTERISTIC characteristic{};
     BTH_LE_GATT_DESCRIPTOR cccd_descriptor{};
     bool has_cccd_descriptor{};
+    bool always_write_cccd{};
     Byte feature_index{};
     Byte hidpp_major{};
     Byte hidpp_minor{};
@@ -1180,29 +1182,56 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
     std::exception_ptr failure;
 
     try {
-        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, false);
+        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd);
 
         // Try ultra-fast reconnect path when feature index & baseline are already cached for this mouse.
         if (cache.has_feature && cache.has_baseline) {
-            try {
-                feature = cache.feature_index;
+            feature = cache.feature_index;
+            auto arm_fast = [&] {
                 plan.emplace(cache.baseline);
                 // Install button handler BEFORE sending diverts so buttons respond immediately as armed.
                 transport.set_button_handler(feature, log);
+                bool first = true;
                 while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
+                    // Use standard Write Request on the 1st packet so Windows BLE queues/errors
+                    // reliably instead of silently dropping a WriteWithoutResponse during link bring-up.
                     set_divert(transport, feature, plan->next_to_arm(), true,
-                               /*verify_readback=*/false, reply_ms_fast, /*allow_no_response=*/true);
+                               /*verify_readback=*/false,
+                               first ? reply_ms_fast_first : reply_ms_fast,
+                               /*allow_no_response=*/!first);
+                    first = false;
                 }
+            };
+
+            try {
+                arm_fast();
                 used_fast_path = true;
-            } catch (const TransportError&) {
+            } catch (const TransportError& first_err) {
                 if (signaled(stop) || transport.lost()) throw;
-                // Fast path failed (e.g. CCCD actually disabled on device or feature table changed).
-                // Force-enable CCCD and fall back cleanly to cold discovery.
                 transport.clear_handlers();
                 plan.reset();
-                cache.has_feature = false;
-                cache.has_baseline = false;
-                transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, /*force_write=*/true);
+                // Most common cause on Easy-Switch: Windows cached CCCD=true, but device needs CCCD rewritten
+                // on the fresh BLE link. Rewrite CCCD and stay on the fast 3-packet path!
+                if (!cache.always_write_cccd) {
+                    try {
+                        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, /*force_write=*/true);
+                        arm_fast();
+                        cache.always_write_cccd = true;
+                        used_fast_path = true;
+                    } catch (const TransportError& second_err) {
+                        if (signaled(stop) || transport.lost()) throw;
+                        log(std::format("Fast reconnect fallback ({} -> {}).", first_err.what(), second_err.what()));
+                        transport.clear_handlers();
+                        plan.reset();
+                        cache.has_feature = false;
+                        cache.has_baseline = false;
+                    }
+                } else {
+                    log(std::format("Fast reconnect fallback ({}).", first_err.what()));
+                    cache.has_feature = false;
+                    cache.has_baseline = false;
+                    transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, /*force_write=*/true);
+                }
             }
         }
 
@@ -1239,13 +1268,15 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
         if (!signaled(stop) && !transport.lost()) {
             const auto elapsed_ms = GetTickCount64() - t0;
+            const char* wake_via = transport.link()->aep_confirmed.load(std::memory_order_acquire) ? "aep" : "raw";
             monitor.set_raw_wake(false);
             SetEvent(active);
             if (used_fast_path) {
-                log(std::format("Active (fast, {} ms): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.", elapsed_ms));
+                log(std::format("Active (fast/{}, {} ms{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
+                    wake_via, elapsed_ms, cache.always_write_cccd ? ", cccd" : ""));
             } else {
-                log(std::format("Active (cold, {} ms, HID++ {}.{}, 0x1B04@0x{:02X} v{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
-                    elapsed_ms, cache.hidpp_major, cache.hidpp_minor, cache.feature_index, cache.feature_version));
+                log(std::format("Active (cold/{}, {} ms, HID++ {}.{}, 0x1B04@0x{:02X} v{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
+                    wake_via, elapsed_ms, cache.hidpp_major, cache.hidpp_minor, cache.feature_index, cache.feature_version));
             }
 
             // Wait for stop, link loss, or Modern Standby / S3 resume.

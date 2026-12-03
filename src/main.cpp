@@ -397,9 +397,16 @@ int install_self() {
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     std::wstring cmdline = quoted;
-    check_bool(CreateProcessW(
+    BOOL started = CreateProcessW(
         dest.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
-        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir.c_str(), &si, &pi), "CreateProcessW");
+        CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB, nullptr, dir.c_str(), &si, &pi);
+    if (!started) {
+        cmdline = quoted;
+        started = CreateProcessW(
+            dest.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir.c_str(), &si, &pi);
+    }
+    check_bool(started, "CreateProcessW");
     CloseHandle(pi.hThread);
     UniqueHandle proc(pi.hProcess);
 
