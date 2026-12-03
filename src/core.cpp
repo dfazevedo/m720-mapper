@@ -159,11 +159,14 @@ std::vector<std::max_align_t> aligned_storage(std::size_t bytes) {
 
 struct Link {
     Link(std::wstring device_address, bool confirmed_by_aep)
-        : address(std::move(device_address)), aep_confirmed(confirmed_by_aep) {}
+        : address(std::move(device_address)),
+          woke_by_raw(!confirmed_by_aep),
+          aep_confirmed(confirmed_by_aep) {}
 
     bool lost() const { return signaled(lost_event.get()); }
 
     std::wstring address;
+    bool woke_by_raw{false};
     std::atomic<bool> aep_confirmed{false};
     UniqueHandle lost_event{create_event(true)};
 };
@@ -864,7 +867,9 @@ struct DeviceCache {
     BTH_LE_GATT_CHARACTERISTIC characteristic{};
     BTH_LE_GATT_DESCRIPTOR cccd_descriptor{};
     bool has_cccd_descriptor{};
-    bool always_write_cccd{};
+    // M720 BLE resets notification subscription on Easy-Switch even while Windows caches CCCD=true.
+    // Rewriting CCCD proactively on reconnects avoids a wasted 250ms first-packet timeout.
+    bool always_write_cccd{true};
     Byte feature_index{};
     Byte hidpp_major{};
     Byte hidpp_minor{};
@@ -1182,10 +1187,11 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
     std::exception_ptr failure;
 
     try {
-        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd);
+        const bool is_reconnect = cache.has_feature && cache.has_baseline;
+        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, is_reconnect && cache.always_write_cccd);
 
         // Try ultra-fast reconnect path when feature index & baseline are already cached for this mouse.
-        if (cache.has_feature && cache.has_baseline) {
+        if (is_reconnect) {
             feature = cache.feature_index;
             auto arm_fast = [&] {
                 plan.emplace(cache.baseline);
@@ -1268,12 +1274,12 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
         if (!signaled(stop) && !transport.lost()) {
             const auto elapsed_ms = GetTickCount64() - t0;
-            const char* wake_via = transport.link()->aep_confirmed.load(std::memory_order_acquire) ? "aep" : "raw";
+            const char* wake_via = transport.link()->woke_by_raw ? "raw" : "aep";
             monitor.set_raw_wake(false);
             SetEvent(active);
             if (used_fast_path) {
-                log(std::format("Active (fast/{}, {} ms{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
-                    wake_via, elapsed_ms, cache.always_write_cccd ? ", cccd" : ""));
+                log(std::format("Active (fast/{}, {} ms): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
+                    wake_via, elapsed_ms));
             } else {
                 log(std::format("Active (cold/{}, {} ms, HID++ {}.{}, 0x1B04@0x{:02X} v{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
                     wake_via, elapsed_ms, cache.hidpp_major, cache.hidpp_minor, cache.feature_index, cache.feature_version));

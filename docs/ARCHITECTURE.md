@@ -1,79 +1,35 @@
-# Arquitetura
+# Arquitetura (v3.0.0 — Win32 Puro)
 
-Referência para revisão do código nativo C++20 de `v2.0.0`, baseada no commit `733a146`. Leitura conferida em 03/12/2026. As validações de hardware citadas em [REVIEW.md](REVIEW.md) são históricas.
+Referência técnica da versão `v3.0.0` em C++20 Win32 puro (sem C++/WinRT, sem SetupAPI e sem Shell32).
 
 ## Componentes
 
 | Arquivo | Responsabilidade |
 | --- | --- |
-| [src/main.cpp](../src/main.cpp) | Entrada GUI Win32, CLI, singleton, eventos IPC, log e códigos de saída |
+| [src/main.cpp](../src/main.cpp) | Entrada GUI Win32 (`__argc`/`__wargv`), CLI (`--install`/`--uninstall`/`--status`/`--stop`), singleton, eventos IPC, log Win32 direto |
 | [src/core.hpp](../src/core.hpp) | Interface do núcleo e callback de log |
-| [src/core.cpp](../src/core.cpp) | Descoberta SetupAPI, monitor WinRT, transporte GATT, sessão de reporting e SendInput |
-| [src/protocol.hpp](../src/protocol.hpp) | Pacotes HID++, respostas, snapshot e detecção de novas pressões |
-| [tests/protocol_tests.cpp](../tests/protocol_tests.cpp) | Testes independentes de Bluetooth para protocolo e plano de restauração |
-| [scripts](../scripts) | Instalação por usuário, migração e remoção |
+| [src/core.cpp](../src/core.cpp) | Descoberta `CfgMgr32`, monitor `DevCreateObjectQuery` + PnP + Power Resume + Raw Input sob demanda, transporte GATT com cache e `SendInput` |
+| [src/protocol.hpp](../src/protocol.hpp) | Pacotes HID++ de 18 bytes, respostas, snapshot, plano de restauração, backoff adaptativo e detecção de pressões |
+| [tests/protocol_tests.cpp](../tests/protocol_tests.cpp) | Testes unitários independentes de Bluetooth |
+| [scripts](../scripts) | Scripts PowerShell opcionais de instalação/remoção |
 
-O executável usa subsystem Windows e CRT estático. Sem argumentos, fica residente sem criar janela. `--run` executa o mesmo núcleo e tenta escrever também no console do processo pai. Os comandos e seus códigos estão no [README em português](../README.pt-BR.md).
+## Fluxo de reconexão e monitoramento
 
-## Da conexão à tecla
-
-1. `Monitor` observa dispositivos BLE pareados por `DeviceWatcher`, com as propriedades AEP de endereço e conexão. A indicação de nome contendo `M720` orienta novas tentativas enquanto a interface ainda aparece.
-2. SetupAPI enumera interfaces BLE/GATT. O filtro exige o fabricante Logitech e PID B015 no caminho. O endereço do caminho é associado ao AEP correspondente apenas em memória.
-3. `connect` adquire um novo `Link` antes de abrir o handle. Procura o serviço `00010000-0000-1000-8000-011f2000046d` e a característica `00010001-0000-1000-8000-011f2000046d`, gravável e notificável.
-4. `Transport` registra notificações, habilita o CCCD se necessário e valida a raiz HID++ com ping e desafio. Consulta o índice dinâmico do recurso `0x1B04`.
-5. A sessão captura o reporting dos três CIDs, ativa o bit de desvio temporário e confirma cada alteração por leitura. Somente então instala o listener e sinaliza `active`.
-6. `Buttons` identifica novas pressões. `send` chama SendInput com Ctrl+C para `0x0056`, Ctrl+V para `0x0053` e Print Screen para `0x00D0`.
-
-A função de envio usa pares de pressionar/soltar, com liberação de Ctrl após a letra e a flag de tecla estendida para Print Screen. A lista retornada por `Buttons` mantém a ordem do evento e elimina repetições enquanto o botão continua pressionado. A classe aceita até quatro CIDs reportados e produz ações apenas para os três alvos.
-
-## Formato HID++ neste transporte
-
-Cada payload GATT tem exatamente 18 bytes. O callback descarta outros tamanhos.
-
-| Offset | Conteúdo |
-| --- | --- |
-| 0 | Índice do recurso |
-| 1 | Função no nibble alto e software ID no nibble baixo |
-| 2–17 | Parâmetros ou resultado, em big-endian para palavras de 16 bits |
-
-Os bytes `11 FF` de um relatório HID++ longo convencional ficam fora desse payload BLE. Uma requisição usa `(function << 4) | software_id`, com IDs de 1 a 15, inicialmente `0xD`. Existe uma transação pendente por transporte. A resposta deve repetir recurso e função/software ID. Um pacote iniciado por `FF`, seguido de recurso e endereço da função, é tratado como erro do dispositivo. Notificações têm software ID zero e passam pelo filtro específico do listener.
-
-O ping usa recurso zero, função 1 e um desafio ecoado. A consulta da raiz usa função zero e parâmetros `1B 04`. O índice `0x0B` e a versão 3 foram observados no hardware testado, mas o código resolve o índice a cada sessão.
-
-## Reconexão e geração da sessão
-
-Cada `Link` funciona como uma geração lógica, com evento manual de perda. Ao receber desconexão, remoção do AEP ou parada do watcher, o monitor sinaliza esse evento. O retorno do mesmo endereço não limpa o evento antigo. Uma nova aquisição cria outro objeto `Link`, outro handle GATT e outro snapshot.
-
-Enquanto o mouse está desconectado, o núcleo espera eventos de mudança ou parada sem timer periódico. Se houver candidato conectado ou indicação AEP de M720 online, aplica um intervalo de 2,5 s para tentar obter a interface. A espera ativa também termina pelo evento de perda do `Link`. Uma parada do watcher provoca a recriação do monitor.
-
-A geração depende das notificações do Windows. Ela não detecta por conta própria uma perda física que o sistema ainda não tenha informado. O código atual não envia heartbeat periódico durante o estado ativo.
-
-## Concorrência e vida útil dos callbacks
-
-O fluxo principal realiza as operações GATT e a restauração. Callbacks WinRT atualizam `MonitorState` sob mutex e capturam um `shared_ptr` desse estado. `active` é uma referência fraca ao `Link`; o transporte mantém sua referência forte.
-
-O callback GATT recebe um token numérico. Um registro global protegido por mutex associa esse token a um `weak_ptr<Notifications>`. O callback obtém uma referência forte antes de usar os dados, libera o mutex global e então bloqueia o mutex da sessão. O estado guarda a resposta pendente, seu evento e o listener. Isso permite que uma notificação já em andamento mantenha o estado vivo durante o teardown.
-
-O teardown limpa o listener sob o mutex da sessão, remove o token do registro e desregistra o evento nativo. A limpeza do listener espera uma invocação concorrente terminar. O processamento dos botões, SendInput e eventual log de erro acontecem dentro desse callback e desse mutex. As fronteiras de exceção e o tempo gasto nesses trechos são pontos de revisão.
-
-## Snapshot, rollback e CCCD
-
-`ReportingPlan` captura CID, flags e remapeamento interno. Registra cada tentativa antes da escrita, pois um timeout pode ocorrer depois de o firmware aplicar o comando. `set_divert` altera somente o bit temporário, usando a máscara de validade correspondente. O remapeamento enviado como zero preserva o anterior. Os demais bits e o remapeamento são conferidos em `getCidReporting`.
-
-O M720 testado confirma a escrita com parâmetros zerados. Por isso, o ACK é combinado com uma leitura posterior, em vez de exigir eco dos parâmetros. O encerramento limpa o listener e restaura os CIDs tentados em ordem inversa. Se o `Link` já estiver perdido, abandona o snapshot daquela geração. Erros de restauração na conexão ainda válida resultam em erro de sessão.
-
-O CCCD tem um snapshot próprio. Se a notificação já estava habilitada, ele permanece como estava. Caso precise habilitá-la, a configuração anterior fica salva para restauração. `--probe` e `--listen` também usam esse ciclo com tratamento de exceção e preservam o reporting dos CIDs. `--diagnose` faz leitura direta da característica.
-
-## IPC, singleton e instalação
-
-O mutex de instância e os eventos `stop`, `active`, `waiting`, `finished` e `failed` têm nomes em `Local\M720Mapper.Native.<SID>.*`. O namespace `Local` delimita a sessão Windows, e a DACL concede acesso ao SID do usuário. Esses objetos permitem consultar e encerrar a instância do mesmo usuário e sessão.
-
-Há também `Local\M720Mapper-B015`, com segurança padrão do processo, para exclusão de transporte compatível com o Mapper legado. O residente e os comandos `--probe`/`--listen` o adquirem. `--diagnose` faz apenas leitura e não adquire esse mutex. O desenho seleciona o primeiro dispositivo compatível e mantém uma instância residente por usuário/sessão.
-
-`--stop` sinaliza o evento e aguarda `finished` ou `failed` por até 45 s. `finished` vem após o retorno do núcleo, incluindo o rollback aplicável. O instalador também aguarda a saída do processo antes de substituir arquivos.
-
-O instalador trabalha sem elevação em `%LOCALAPPDATA%\M720Mapper`, faz backup e confere hashes, para graciosamente a versão anterior e inicia a nova. Confirma `--status` antes de trocar HKCU Run e remover os helpers antigos. Aceita ativo ou espera por mouse ausente, conforme `-RequireActive`. A remoção para o processo e preserva logs e backups. As etapas de recuperação ficam nos scripts para auditoria.
-
-O log fica em `Mapper.log`, com rotação ao ultrapassar 1 MiB e uma cópia `.1`. A escrita usa mutex dentro do processo. O log registra horário local e pode omitir mensagens quando a criação, abertura ou rotação do arquivo falha.
-
-As referências públicas de protocolo e APIs constam no [README](../README.md). O projeto usa a [licença MIT](../LICENSE).
+1. **Detecção nativa de estado BLE (`Monitor`):**
+   - `DevCreateObjectQuery` (`cfgmgr32.dll`, `DevObjectTypeAEP`, `DevQueryFlagUpdateResults`) acompanha `System.Devices.Aep.DeviceAddress` e `System.Devices.Aep.IsConnected` para dispositivos BLE pareados sem carregar o stack C++/WinRT.
+   - `CM_Register_Notification` monitora chegada e remoção da interface GATT (`{6e3bb679-4372-40c8-9eaa-4509df260cd8}`).
+   - `PowerRegisterSuspendResumeNotification` (`PowrProf.dll`) detecta retomada de S3 e Modern Standby (S0ix) para revalidar o `divert` do mouse após a suspensão.
+   - `RawInputWake` mantém uma janela `HWND_MESSAGE` (que também trata `WM_ENDSESSION`) e ativa `RIDEV_INPUTSINK` **somente enquanto o mouse está desconectado**. No primeiro pacote HID do M720 (`VID&02046D_PID&B015`), desregistra o Raw Input imediatamente (0% CPU enquanto ativo) e acorda a thread de conexão sem esperar o atraso do AEP.
+2. **Descoberta direta e cache por endereço (`DeviceCache`):**
+   - `CM_Get_Device_Interface_ListW` prioriza diretamente o serviço vendor da Logitech (`{00010000-0000-1000-8000-011f2000046d}`), evitando abrir serviços GATT irrelevantes.
+   - Após o primeiro handshake frio (`Ping` + `0x1B04` + leitura de baseline dos 3 CIDs), o caminho GATT, a característica, o descritor CCCD, o índice do recurso e o snapshot ficam em cache por endereço BLE.
+3. **Rearmamento rápido:**
+   - Na reconexão Easy-Switch, o handler de botões é instalado antes dos comandos de desvio.
+   - O CCCD é reescrito proativamente (o firmware do M720 limpa a assinatura ao trocar de canal mesmo quando o cache do Windows ainda indica ativo).
+   - Os 3 desvios (`0x0053`, `0x0056`, `0x00D0`) são enviados em sequência usando Write Request no 1º pacote (para fila/erro imediato na pilha BLE) e `BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE` nos seguintes, sem leituras redundantes de confirmação.
+   - Em qualquer divergência, há fallback automático para descoberta completa.
+4. **Concorrência de callback e entrada:**
+   - `gatt_notification_callback` extrai os CIDs recém-pressionados sob `state->mutex`, libera o mutex e só então chama `SendInput` (com `wVk` e `wScan` via `MapVirtualKeyW`), evitando bloquear callbacks ou teardown.
+5. **Resiliência e restauração:**
+   - A restauração dos CIDs e do CCCD só é executada em encerramento explícito (`--stop` ou `WM_ENDSESSION`) enquanto o link ainda está válido.
+   - Falhas transitórias de transporte, PnP ou monitor são registradas e recuperadas com backoff adaptativo (`50 → 100 → 150 → 250 → 500 → 1000 ms`), mantendo o processo residente ativo continuamente.
