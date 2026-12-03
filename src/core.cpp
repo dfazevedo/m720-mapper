@@ -632,7 +632,7 @@ public:
         filters[4].Operator = DEVPROP_OPERATOR_OR_CLOSE;
 
         const auto hr = api_.create(
-            DevObjectTypeAep,
+            DevObjectTypeAEP,
             DevQueryFlagUpdateResults,
             static_cast<ULONG>(requested.size()),
             requested.data(),
