@@ -6,6 +6,7 @@
 #include <devfiltertypes.h>
 #include <devquery.h>
 #include <powrprof.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <array>
@@ -548,6 +549,12 @@ private:
             }
             return 0;
 
+        case WM_WTSSESSION_CHANGE:
+            if (wp == WTS_SESSION_UNLOCK) {
+                state_->note_power_resume();
+            }
+            return 0;
+
         case WM_QUERYENDSESSION:
             return TRUE;
 
@@ -557,6 +564,7 @@ private:
 
         case WM_CLOSE:
             apply_registration(hwnd, false);
+            WTSUnRegisterSessionNotification(hwnd);
             DestroyWindow(hwnd);
             return 0;
 
@@ -581,6 +589,7 @@ private:
         RegisterClassExW(&wc);
 
         hwnd_ = CreateWindowExW(0, class_name, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
+        if (hwnd_) WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
         SetEvent(ready_.get());
         if (!hwnd_) return;
 
@@ -1030,8 +1039,11 @@ public:
             enabled = *cccd_;
         } else {
             enabled.DescriptorType = ClientCharacteristicConfiguration;
+            enabled.DescriptorUuid = descriptor_.DescriptorUuid;
             cccd_ = enabled; // original assumed disabled if cache unreadable
         }
+        enabled.DescriptorType = ClientCharacteristicConfiguration;
+        enabled.DescriptorUuid = descriptor_.DescriptorUuid;
         enabled.ClientCharacteristicConfiguration.IsSubscribeToNotification = TRUE;
         check_link();
         check_gatt(BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &enabled, 0),
@@ -1188,7 +1200,10 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
     try {
         const bool is_reconnect = cache.has_feature && cache.has_baseline;
-        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, is_reconnect && cache.always_write_cccd);
+        // Always write CCCD proactively on fresh links (both cold boot and Easy-Switch reconnect):
+        // Windows' persisted GATT cache frequently reports CCCD=true even when the M720 requires
+        // a fresh subscription write on the new link.
+        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd);
 
         // Try ultra-fast reconnect path when feature index & baseline are already cached for this mouse.
         if (is_reconnect) {
@@ -1242,15 +1257,8 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
         }
 
         if (!used_fast_path && !signaled(stop) && !transport.lost()) {
-            FeatureInfo info{};
-            try {
-                info = read_feature(transport, /*allow_no_response=*/true);
-            } catch (const TransportError&) {
-                if (signaled(stop) || transport.lost()) throw;
-                // Retry once after explicitly writing CCCD in case Windows cache was stale.
-                transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, /*force_write=*/true);
-                info = read_feature(transport, /*allow_no_response=*/false);
-            }
+            // Use standard Write Request on cold-start root ping for reliable bring-up after boot.
+            const auto info = read_feature(transport, /*allow_no_response=*/false);
             feature = info.feature_index;
             cache.feature_index = info.feature_index;
             cache.hidpp_major = info.hidpp_major;
@@ -1297,16 +1305,20 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
                 if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_OBJECT_0 + 1) break;
 
                 const bool is_resume = (wait_res == WAIT_OBJECT_0 + 2);
-                if (is_resume) ResetEvent(mon_state.resume_event.get());
+                if (is_resume) {
+                    ResetEvent(mon_state.resume_event.get());
+                    // Reopen GATT handle, event registration, CCCD, and diverts cleanly after
+                    // Modern Standby / S3 resume or session unlock (~100-150 ms via fast path).
+                    log("System resumed or unlocked. Refreshing Bluetooth GATT session.");
+                    break;
+                }
 
-                // Verify live divert state after power resume or unconfirmed raw-input wake.
+                // Verify live divert state after unconfirmed raw-input wake.
                 if (signaled(stop) || transport.lost()) break;
                 try {
                     const auto check = read_reporting(transport, feature, back, reply_ms_fast, /*allow_no_response=*/true);
                     if (!check.diverted()) {
-                        log(is_resume
-                            ? "M720 divert cleared after resume. Rearming."
-                            : "M720 divert state cleared. Rearming.");
+                        log("M720 divert state cleared. Rearming.");
                         break;
                     }
                     if (!confirmed && mon_state.is_address_online(transport.link()->address)) {
