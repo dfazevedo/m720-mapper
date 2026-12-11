@@ -29,8 +29,7 @@ namespace {
 
 using namespace hidpp;
 
-constexpr DWORD reply_ms_fast_first = 250;
-constexpr DWORD reply_ms_fast = 600;
+constexpr DWORD reply_ms_fast = 1000;
 constexpr DWORD reply_ms_cold = 2500;
 constexpr DWORD waking_verify_ms = 5000;
 constexpr auto more_data = HRESULT_FROM_WIN32(ERROR_MORE_DATA);
@@ -1020,16 +1019,16 @@ public:
             }
         }
 
-        if (!force_write) {
-            // Read from Windows GATT cache (0 ms, zero BLE air traffic).
+        // Always read cached CCCD first so cccd_ preserves the original descriptor metadata.
+        {
             USHORT required{};
             const auto size_res = BluetoothGATTGetDescriptorValue(device_.get(), &descriptor_, 0, nullptr, &required, 0);
             if (size_res == more_data && required >= sizeof(BTH_LE_GATT_DESCRIPTOR_VALUE)) {
                 auto buffer = aligned_storage(required);
                 auto* current = reinterpret_cast<PBTH_LE_GATT_DESCRIPTOR_VALUE>(buffer.data());
                 if (BluetoothGATTGetDescriptorValue(device_.get(), &descriptor_, required, current, &required, 0) == S_OK) {
-                    if (current->ClientCharacteristicConfiguration.IsSubscribeToNotification) return;
-                    cccd_ = *current;
+                    if (!force_write && current->ClientCharacteristicConfiguration.IsSubscribeToNotification) return;
+                    if (!cccd_) cccd_ = *current;
                 }
             }
         }
@@ -1205,59 +1204,33 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
         // a fresh subscription write on the new link.
         transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd);
 
-        // Try ultra-fast reconnect path when feature index & baseline are already cached for this mouse.
+        // Try fast reconnect path when feature index & baseline are already cached for this mouse.
+        // Always use standard GATT Write Request (allow_no_response = false) so ATT flow control
+        // stays reliable and never stalls unsolicited M720 button notifications.
         if (is_reconnect) {
             feature = cache.feature_index;
-            auto arm_fast = [&] {
+            try {
                 plan.emplace(cache.baseline);
                 // Install button handler BEFORE sending diverts so buttons respond immediately as armed.
                 transport.set_button_handler(feature, log);
-                bool first = true;
                 while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
-                    // Use standard Write Request on the 1st packet so Windows BLE queues/errors
-                    // reliably instead of silently dropping a WriteWithoutResponse during link bring-up.
                     set_divert(transport, feature, plan->next_to_arm(), true,
-                               /*verify_readback=*/false,
-                               first ? reply_ms_fast_first : reply_ms_fast,
-                               /*allow_no_response=*/!first);
-                    first = false;
+                               /*verify_readback=*/false, reply_ms_fast, /*allow_no_response=*/false);
                 }
-            };
-
-            try {
-                arm_fast();
                 used_fast_path = true;
             } catch (const TransportError& first_err) {
                 if (signaled(stop) || transport.lost()) throw;
+                // Do not reuse a timed-out Transport handle or overwrite cached baseline with
+                // partially-diverted flags: close this handle cleanly and let run_mapper reopen fresh.
+                log(std::format("Fast reconnect failed ({}). Reopening GATT handle.", first_err.what()));
                 transport.clear_handlers();
                 plan.reset();
-                // Most common cause on Easy-Switch: Windows cached CCCD=true, but device needs CCCD rewritten
-                // on the fresh BLE link. Rewrite CCCD and stay on the fast 3-packet path!
-                if (!cache.always_write_cccd) {
-                    try {
-                        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, /*force_write=*/true);
-                        arm_fast();
-                        cache.always_write_cccd = true;
-                        used_fast_path = true;
-                    } catch (const TransportError& second_err) {
-                        if (signaled(stop) || transport.lost()) throw;
-                        log(std::format("Fast reconnect fallback ({} -> {}).", first_err.what(), second_err.what()));
-                        transport.clear_handlers();
-                        plan.reset();
-                        cache.has_feature = false;
-                        cache.has_baseline = false;
-                    }
-                } else {
-                    log(std::format("Fast reconnect fallback ({}).", first_err.what()));
-                    cache.has_feature = false;
-                    cache.has_baseline = false;
-                    transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, /*force_write=*/true);
-                }
+                cache.has_feature = false;
+                throw;
             }
         }
 
         if (!used_fast_path && !signaled(stop) && !transport.lost()) {
-            // Use standard Write Request on cold-start root ping for reliable bring-up after boot.
             const auto info = read_feature(transport, /*allow_no_response=*/false);
             feature = info.feature_index;
             cache.feature_index = info.feature_index;
@@ -1266,15 +1239,16 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
             cache.feature_version = info.feature_version;
             cache.has_feature = true;
 
-            const auto snapshot = read_snapshot(transport, feature, /*allow_no_response=*/true);
-            cache.baseline = snapshot;
-            cache.has_baseline = true;
-            plan.emplace(snapshot);
+            if (!cache.has_baseline) {
+                cache.baseline = read_snapshot(transport, feature, /*allow_no_response=*/false);
+                cache.has_baseline = true;
+            }
+            plan.emplace(cache.baseline);
 
             transport.set_button_handler(feature, log);
             while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
                 set_divert(transport, feature, plan->next_to_arm(), true,
-                           /*verify_readback=*/true, reply_ms_cold, /*allow_no_response=*/true);
+                           /*verify_readback=*/true, reply_ms_cold, /*allow_no_response=*/false);
             }
         }
 
@@ -1316,7 +1290,7 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
                 // Verify live divert state after unconfirmed raw-input wake.
                 if (signaled(stop) || transport.lost()) break;
                 try {
-                    const auto check = read_reporting(transport, feature, back, reply_ms_fast, /*allow_no_response=*/true);
+                    const auto check = read_reporting(transport, feature, back, reply_ms_fast, /*allow_no_response=*/false);
                     if (!check.diverted()) {
                         log("M720 divert state cleared. Rearming.");
                         break;
@@ -1522,14 +1496,14 @@ void probe(const Log& log) {
     diagnostic_session(*transport, [&] {
         FeatureInfo info{};
         try {
-            info = read_feature(*transport, /*allow_no_response=*/true);
+            info = read_feature(*transport, /*allow_no_response=*/false);
         } catch (const TransportError&) {
             transport->ensure_notifications(nullptr, nullptr, /*force_write=*/true);
             info = read_feature(*transport, /*allow_no_response=*/false);
         }
         log(std::format("HID++ {}.{}", info.hidpp_major, info.hidpp_minor));
         log(std::format("0x1B04: index 0x{:02X}, version {}", info.feature_index, info.feature_version));
-        for (const auto& state : read_snapshot(*transport, info.feature_index, /*allow_no_response=*/true)) {
+        for (const auto& state : read_snapshot(*transport, info.feature_index, /*allow_no_response=*/false)) {
             log(std::format("CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
         }
     });
@@ -1541,14 +1515,14 @@ void listen(std::chrono::seconds duration, const Log& log) {
     diagnostic_session(*transport, [&] {
         FeatureInfo info{};
         try {
-            info = read_feature(*transport, /*allow_no_response=*/true);
+            info = read_feature(*transport, /*allow_no_response=*/false);
         } catch (const TransportError&) {
             transport->ensure_notifications(nullptr, nullptr, /*force_write=*/true);
             info = read_feature(*transport, /*allow_no_response=*/false);
         }
         log(std::format("HID++ {}.{}", info.hidpp_major, info.hidpp_minor));
         log(std::format("0x1B04: index 0x{:02X}, version {}", info.feature_index, info.feature_version));
-        for (const auto& state : read_snapshot(*transport, info.feature_index, /*allow_no_response=*/true)) {
+        for (const auto& state : read_snapshot(*transport, info.feature_index, /*allow_no_response=*/false)) {
             log(std::format("CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
         }
         transport->set_raw_listener([buttons = Buttons(info.feature_index), &log](const Packet& packet) mutable {

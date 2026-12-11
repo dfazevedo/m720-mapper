@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(M720Mapper VERSION 3.0.1 LANGUAGES CXX)
+project(M720Mapper VERSION 3.0.2 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Build with MSVC x64 and the Windows SDK.")
