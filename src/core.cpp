@@ -32,6 +32,7 @@ using namespace hidpp;
 constexpr DWORD reply_ms_fast = 1000;
 constexpr DWORD reply_ms_cold = 2500;
 constexpr DWORD waking_verify_ms = 5000;
+constexpr DWORD resume_settle_ms = 400;
 constexpr auto more_data = HRESULT_FROM_WIN32(ERROR_MORE_DATA);
 
 constexpr GUID ble_device_guid{0x781aee18, 0x7733, 0x4ce4, {0xad, 0xd0, 0x91, 0xf4, 0x1c, 0x67, 0xb5, 0x92}};
@@ -886,6 +887,8 @@ struct DeviceCache {
     Snapshot baseline{};
     bool has_baseline{};
     bool disable_write_no_resp{};
+    // Forces a full CCCD (0->1) + divert (0->1) reset on cold boot, timeout recovery, and resume/unlock.
+    bool needs_full_reset{true};
 };
 
 class Transport {
@@ -896,6 +899,16 @@ public:
           state_(std::make_shared<Notifications>()), callback_id_(next_callback.fetch_add(1)),
           force_write_with_response_(disable_write_no_resp) {
         state_->link = std::move(link);
+    }
+
+    ~Transport() {
+        clear_handlers();
+        unregister();
+    }
+
+    void register_event() {
+        check_link();
+        if (registration_handle_) return;
         {
             std::scoped_lock lock(callback_mutex);
             callbacks.emplace(callback_id_, state_);
@@ -909,11 +922,6 @@ public:
             unregister();
             check_gatt(result, "BluetoothGATTRegisterEvent");
         }
-    }
-
-    ~Transport() {
-        clear_handlers();
-        unregister();
     }
 
     bool lost() const { return state_->link && state_->link->lost(); }
@@ -990,7 +998,7 @@ public:
     }
 
     void ensure_notifications(BTH_LE_GATT_DESCRIPTOR* cached_descriptor = nullptr,
-                              bool* has_cached = nullptr, bool force_write = false) {
+                              bool* has_cached = nullptr, bool force_write = false, bool toggle_reset = false) {
         check_link();
         if (cached_descriptor && has_cached && *has_cached &&
             cached_descriptor->DescriptorType == ClientCharacteristicConfiguration) {
@@ -1027,26 +1035,42 @@ public:
                 auto buffer = aligned_storage(required);
                 auto* current = reinterpret_cast<PBTH_LE_GATT_DESCRIPTOR_VALUE>(buffer.data());
                 if (BluetoothGATTGetDescriptorValue(device_.get(), &descriptor_, required, current, &required, 0) == S_OK) {
-                    if (!force_write && current->ClientCharacteristicConfiguration.IsSubscribeToNotification) return;
+                    if (!force_write && !toggle_reset && current->ClientCharacteristicConfiguration.IsSubscribeToNotification) {
+                        register_event();
+                        return;
+                    }
                     if (!cccd_) cccd_ = *current;
                 }
             }
         }
 
-        BTH_LE_GATT_DESCRIPTOR_VALUE enabled{};
+        BTH_LE_GATT_DESCRIPTOR_VALUE desc_val{};
         if (cccd_) {
-            enabled = *cccd_;
+            desc_val = *cccd_;
         } else {
-            enabled.DescriptorType = ClientCharacteristicConfiguration;
-            enabled.DescriptorUuid = descriptor_.DescriptorUuid;
-            cccd_ = enabled; // original assumed disabled if cache unreadable
+            desc_val.DescriptorType = ClientCharacteristicConfiguration;
+            desc_val.DescriptorUuid = descriptor_.DescriptorUuid;
+            cccd_ = desc_val; // original assumed disabled if cache unreadable
         }
-        enabled.DescriptorType = ClientCharacteristicConfiguration;
-        enabled.DescriptorUuid = descriptor_.DescriptorUuid;
-        enabled.ClientCharacteristicConfiguration.IsSubscribeToNotification = TRUE;
+        desc_val.DescriptorType = ClientCharacteristicConfiguration;
+        desc_val.DescriptorUuid = descriptor_.DescriptorUuid;
+
+        if (toggle_reset) {
+            // Toggle CCCD 0 -> 1 to force Windows BthLEEnum.sys to transmit real ATT Write Requests
+            // over the BLE radio and flush any wedged kernel/firmware notification subscription.
+            desc_val.ClientCharacteristicConfiguration.IsSubscribeToNotification = FALSE;
+            desc_val.ClientCharacteristicConfiguration.IsSubscribeToIndication = FALSE;
+            check_link();
+            BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &desc_val, 0);
+            Sleep(20);
+        }
+
+        desc_val.ClientCharacteristicConfiguration.IsSubscribeToNotification = TRUE;
         check_link();
-        check_gatt(BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &enabled, 0),
+        check_gatt(BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &desc_val, 0),
             "BluetoothGATTSetDescriptorValue");
+        // Register the GATT event callback AFTER CCCD is enabled (recommended Win32 BLE order).
+        register_event();
     }
 
     void restore_notifications() {
@@ -1062,7 +1086,10 @@ private:
             std::scoped_lock lock(callback_mutex);
             callbacks.erase(callback_id_);
         }
-        if (registration_handle_) BluetoothGATTUnregisterEvent(registration_handle_, 0);
+        if (registration_handle_) {
+            BluetoothGATTUnregisterEvent(registration_handle_, 0);
+            registration_handle_ = nullptr;
+        }
     }
 
     void check_link() const {
@@ -1199,10 +1226,12 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
     try {
         const bool is_reconnect = cache.has_feature && cache.has_baseline;
-        // Always write CCCD proactively on fresh links (both cold boot and Easy-Switch reconnect):
-        // Windows' persisted GATT cache frequently reports CCCD=true even when the M720 requires
-        // a fresh subscription write on the new link.
-        transport.ensure_notifications(&cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd);
+        const bool full_reset = cache.needs_full_reset || !is_reconnect;
+        // Write CCCD proactively and register GATT event AFTER CCCD is active.
+        // On cold boot, timeout recovery, or power resume/unlock, toggle CCCD 0 -> 1 to guarantee
+        // real over-the-air ATT writes and reset any stalled notification pipeline.
+        transport.ensure_notifications(
+            &cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd, full_reset);
 
         // Try fast reconnect path when feature index & baseline are already cached for this mouse.
         // Always use standard GATT Write Request (allow_no_response = false) so ATT flow control
@@ -1214,7 +1243,13 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
                 // Install button handler BEFORE sending diverts so buttons respond immediately as armed.
                 transport.set_button_handler(feature, log);
                 while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
-                    set_divert(transport, feature, plan->next_to_arm(), true,
+                    const auto target = plan->next_to_arm();
+                    if (full_reset) {
+                        // Cleanly transition 0 -> 1 in M720 0x1B04 firmware after sleep/unlock/timeout.
+                        set_divert(transport, feature, target, false,
+                                   /*verify_readback=*/false, reply_ms_fast, /*allow_no_response=*/false);
+                    }
+                    set_divert(transport, feature, target, true,
                                /*verify_readback=*/false, reply_ms_fast, /*allow_no_response=*/false);
                 }
                 used_fast_path = true;
@@ -1226,6 +1261,7 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
                 transport.clear_handlers();
                 plan.reset();
                 cache.has_feature = false;
+                cache.needs_full_reset = true;
                 throw;
             }
         }
@@ -1247,7 +1283,12 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
             transport.set_button_handler(feature, log);
             while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
-                set_divert(transport, feature, plan->next_to_arm(), true,
+                const auto target = plan->next_to_arm();
+                if (full_reset) {
+                    set_divert(transport, feature, target, false,
+                               /*verify_readback=*/false, reply_ms_cold, /*allow_no_response=*/false);
+                }
+                set_divert(transport, feature, target, true,
                            /*verify_readback=*/true, reply_ms_cold, /*allow_no_response=*/false);
             }
         }
@@ -1255,13 +1296,14 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
         cache.disable_write_no_resp = transport.write_no_resp_disabled();
 
         if (!signaled(stop) && !transport.lost()) {
+            cache.needs_full_reset = false;
             const auto elapsed_ms = GetTickCount64() - t0;
             const char* wake_via = transport.link()->woke_by_raw ? "raw" : "aep";
             monitor.set_raw_wake(false);
             SetEvent(active);
             if (used_fast_path) {
-                log(std::format("Active (fast/{}, {} ms): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
-                    wake_via, elapsed_ms));
+                log(std::format("Active ({}/{}, {} ms): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
+                    full_reset ? "reset" : "fast", wake_via, elapsed_ms));
             } else {
                 log(std::format("Active (cold/{}, {} ms, HID++ {}.{}, 0x1B04@0x{:02X} v{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
                     wake_via, elapsed_ms, cache.hidpp_major, cache.hidpp_minor, cache.feature_index, cache.feature_version));
@@ -1280,9 +1322,12 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
                 const bool is_resume = (wait_res == WAIT_OBJECT_0 + 2);
                 if (is_resume) {
+                    // Let Windows finish waking the Bluetooth radio and coalesce back-to-back
+                    // PBT_APMRESUMEAUTOMATIC + WTS_SESSION_UNLOCK events into a single clean reset.
+                    wait_any(std::array{stop, transport.lost_event()}, resume_settle_ms);
                     ResetEvent(mon_state.resume_event.get());
-                    // Reopen GATT handle, event registration, CCCD, and diverts cleanly after
-                    // Modern Standby / S3 resume or session unlock (~100-150 ms via fast path).
+                    if (signaled(stop) || transport.lost()) break;
+                    cache.needs_full_reset = true;
                     log("System resumed or unlocked. Refreshing Bluetooth GATT session.");
                     break;
                 }
@@ -1300,6 +1345,7 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
                     }
                 } catch (const TransportError& ex) {
                     if (!transport.lost()) {
+                        cache.needs_full_reset = true;
                         log(std::format("M720 health check failed ({}). Reconnecting.", ex.what()));
                     }
                     break;
@@ -1403,6 +1449,7 @@ void run_mapper(HANDLE stop, HANDLE active, HANDLE waiting, const Log& log) {
                     log("M720 restore warning during reconnect. Continuing.");
                 } catch (const TransportError& ex) {
                     if (signaled(stop)) break;
+                    if (!last_attempt_address.empty()) cache[last_attempt_address].needs_full_reset = true;
                     if (last_error != ex.what()) {
                         last_error = ex.what();
                         log(std::format("M720: {} Retrying.", last_error));
