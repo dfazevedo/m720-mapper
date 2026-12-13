@@ -1,12 +1,16 @@
 #include "core.hpp"
 #include "protocol.hpp"
 
-#include <bluetoothleapis.h>
 #include <cfgmgr32.h>
 #include <devfiltertypes.h>
 #include <devquery.h>
 #include <powrprof.h>
 #include <wtsapi32.h>
+
+extern "C" {
+#include <hidsdi.h>
+#include <hidpi.h>
+}
 
 #include <algorithm>
 #include <array>
@@ -31,15 +35,17 @@ using namespace hidpp;
 
 constexpr DWORD reply_ms_fast = 1000;
 constexpr DWORD reply_ms_cold = 2500;
+constexpr DWORD write_timeout_ms = 1500;
 constexpr DWORD waking_verify_ms = 5000;
-constexpr DWORD resume_settle_ms = 400;
-constexpr auto more_data = HRESULT_FROM_WIN32(ERROR_MORE_DATA);
+constexpr DWORD resume_settle_ms = 250;
 
-constexpr GUID ble_device_guid{0x781aee18, 0x7733, 0x4ce4, {0xad, 0xd0, 0x91, 0xf4, 0x1c, 0x67, 0xb5, 0x92}};
-constexpr GUID gatt_service_guid{0x6e3bb679, 0x4372, 0x40c8, {0x9e, 0xaa, 0x45, 0x09, 0xdf, 0x26, 0x0c, 0xd8}};
-constexpr GUID logitech_service_guid{0x00010000, 0, 0x1000, {0x80, 0, 0x01, 0x1f, 0x20, 0, 0x04, 0x6d}};
-constexpr GUID logitech_value_guid{0x00010001, 0, 0x1000, {0x80, 0, 0x01, 0x1f, 0x20, 0, 0x04, 0x6d}};
+constexpr USHORT logitech_hidpp_usage_page = 0xFF43;
+constexpr USHORT logitech_hidpp_long_usage = 0x0202;
+
+constexpr GUID hid_interface_guid{0x4d1e55b2, 0xf16f, 0x11cf, {0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
 constexpr GUID ble_protocol_guid{0xbb7bb05e, 0x5972, 0x42b5, {0x94, 0xfc, 0x76, 0xea, 0xa7, 0x08, 0x4d, 0x49}};
+constexpr GUID lid_switch_guid{0xba3e0f4d, 0xb817, 0x4094, {0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3}};
+constexpr GUID console_display_guid{0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
 
 constexpr DEVPROPKEY prop_name{{0xb725f130, 0x47ef, 0x101a, {0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac}}, 10};
 constexpr DEVPROPKEY prop_aep_protocol_id{{0x3b2ce006, 0x5e61, 0x4fde, {0xba, 0xb8, 0x9b, 0x8a, 0xac, 0x9b, 0x26, 0xdf}}, 5};
@@ -47,8 +53,6 @@ constexpr DEVPROPKEY prop_aep_is_connected{{0xa35996ab, 0x11cf, 0x4935, {0x8b, 0
 constexpr DEVPROPKEY prop_aep_device_address{{0xa35996ab, 0x11cf, 0x4935, {0x8b, 0x61, 0xa6, 0x76, 0x10, 0x81, 0xec, 0xdf}}, 12};
 constexpr DEVPROPKEY prop_aep_is_paired{{0xa35996ab, 0x11cf, 0x4935, {0x8b, 0x61, 0xa6, 0x76, 0x10, 0x81, 0xec, 0xdf}}, 16};
 constexpr DEVPROPKEY prop_aep_ble_issue_inquiry{{0x9744311e, 0x7951, 0x4b2e, {0xb6, 0xf0, 0xec, 0xb2, 0x93, 0xca, 0xc1, 0x19}}, 1};
-
-constexpr wchar_t logitech_service_prefix[] = L"{00010000-0000-1000-8000-011f2000046d}";
 
 struct TransportError : std::runtime_error { using runtime_error::runtime_error; };
 struct RestoreError : std::runtime_error { using runtime_error::runtime_error; };
@@ -87,12 +91,6 @@ private:
 
 [[noreturn]] void throw_win32(DWORD error, std::string_view operation) {
     throw std::runtime_error(std::format("{} failed (Win32 error {}).", operation, error));
-}
-
-void check_gatt(HRESULT result, std::string_view operation) {
-    if (result != S_OK) {
-        throw TransportError(std::format("{} failed (0x{:08X}).", operation, static_cast<unsigned>(result)));
-    }
 }
 
 UniqueHandle create_event(bool manual_reset) {
@@ -134,16 +132,8 @@ std::wstring lower_address(std::wstring_view address) {
     return normalized.size() == 12 ? normalized : std::wstring{};
 }
 
-std::wstring path_address(std::wstring_view path) {
-    const auto product = path.find(L"dev_vid&02046d_pid&b015");
-    if (product == path.npos) return {};
-    const auto end = path.find(L'#', product);
-    if (end == path.npos || end < 13 || path[end - 13] != L'_') return {};
-    return lower_address(path.substr(end - 12, 12));
-}
-
-// Extracts 12-hex BLE address from HID Raw Input device names such as:
-// \\?\hid#{00001812-...}_dev_vid&02046d_pid&b015_rev&0013_dd8b65788581&col02#...
+// Extracts 12-hex BLE address from HID device paths such as:
+// \\?\hid#{00001812-...}_dev_vid&02046d_pid&b015_rev&0013_dd8b65788581&col03#...
 std::wstring hid_path_address(std::wstring_view path) {
     const auto product = path.find(L"dev_vid&02046d_pid&b015");
     if (product == path.npos) return {};
@@ -152,10 +142,6 @@ std::wstring hid_path_address(std::wstring_view path) {
     const auto end = (col != path.npos && (hash == path.npos || col < hash)) ? col : hash;
     if (end == path.npos || end < 13 || path[end - 13] != L'_') return {};
     return lower_address(path.substr(end - 12, 12));
-}
-
-std::vector<std::max_align_t> aligned_storage(std::size_t bytes) {
-    return std::vector<std::max_align_t>((bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
 }
 
 struct Link {
@@ -196,9 +182,13 @@ struct MonitorState {
             if (!online.insert(address).second) return;
         } else {
             waking.erase(address);
-            if (online.erase(address) == 0) return;
+            const bool was_online = online.erase(address) != 0;
             if (auto link = active.lock(); link && link->address == address) {
                 SetEvent(link->lost_event.get());
+            }
+            if (!was_online) {
+                SetEvent(changed.get());
+                return;
             }
         }
         SetEvent(changed.get());
@@ -218,14 +208,12 @@ struct MonitorState {
         SetEvent(changed.get());
     }
 
-    void note_interface_removal(const std::wstring& address, bool is_logitech_service) {
+    void note_interface_removal(const std::wstring& address) {
         std::scoped_lock lock(mutex);
         if (stopped || address.empty()) return;
-        if (is_logitech_service) {
-            waking.erase(address);
-            if (auto link = active.lock(); link && link->address == address) {
-                SetEvent(link->lost_event.get());
-            }
+        waking.erase(address);
+        if (auto link = active.lock(); link && link->address == address) {
+            SetEvent(link->lost_event.get());
         }
         SetEvent(changed.get());
     }
@@ -289,8 +277,6 @@ struct MonitorState {
     }
 };
 
-// Dynamic binding for DevCreateObjectQuery/DevCloseObjectQuery exported by cfgmgr32.dll
-// so we never pull in WinRT/COM/OneCore umbrella libs.
 struct DevQueryApi {
     using CreateFn = HRESULT(WINAPI*)(
         DEV_OBJECT_TYPE, ULONG, ULONG, const DEVPROPCOMPKEY*, ULONG, const DEVPROP_FILTER_EXPRESSION*,
@@ -391,7 +377,6 @@ VOID WINAPI dev_query_callback(HDEVQUERY, PVOID context, const DEV_QUERY_RESULT_
             break;
         }
     } catch (...) {
-        // Never cross C callback boundary with an exception.
     }
 }
 
@@ -403,14 +388,13 @@ DWORD CALLBACK cm_notify_callback(
         }
         auto* state = static_cast<MonitorState*>(context);
         const auto path = to_lower_ascii(event_data->u.DeviceInterface.SymbolicLink);
-        const auto address = path_address(path);
+        const auto address = hid_path_address(path);
         if (address.empty()) return ERROR_SUCCESS;
 
         if (action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL) {
             state->note_interface_arrival(address);
         } else if (action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL) {
-            const bool is_logi = path.find(logitech_service_prefix) != std::wstring::npos;
-            state->note_interface_removal(address, is_logi);
+            state->note_interface_removal(address);
         }
     } catch (...) {
     }
@@ -428,20 +412,20 @@ ULONG CALLBACK power_notify_callback(PVOID context, ULONG type, PVOID) noexcept 
     return ERROR_SUCCESS;
 }
 
-// Hidden message-only window that:
-// 1. Watches Raw Input mouse packets ONLY while the M720 is disconnected/unarmed,
-//    waking the mapper on the very first millisecond of BLE HID traffic.
-// 2. Immediately unregisters Raw Input once armed (0% CPU, 0 wakeups).
-// 3. Signals the stop event on WM_ENDSESSION during Windows shutdown/logoff.
-class RawInputWake {
+// Hidden message-only window that handles:
+// 1. On-demand Raw Input wake-up ONLY while the M720 is disconnected (0% CPU while armed).
+// 2. Session unlock (WTS_SESSION_UNLOCK), lid open (GUID_LIDSWITCH_STATE_CHANGE), and
+//    display on (GUID_CONSOLE_DISPLAY_STATE) transitions to trigger immediate re-arm.
+// 3. Clean shutdown on WM_ENDSESSION.
+class SessionWindow {
 public:
-    RawInputWake(std::shared_ptr<MonitorState> state, HANDLE stop_event)
+    SessionWindow(std::shared_ptr<MonitorState> state, HANDLE stop_event)
         : state_(std::move(state)), stop_event_(stop_event), ready_(create_event(true)) {
         thread_ = std::thread([this] { run(); });
         WaitForSingleObject(ready_.get(), 5000);
     }
 
-    ~RawInputWake() {
+    ~SessionWindow() {
         if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         if (thread_.joinable()) thread_.join();
     }
@@ -464,7 +448,7 @@ private:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
             return TRUE;
         }
-        auto* self = reinterpret_cast<RawInputWake*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        auto* self = reinterpret_cast<SessionWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
         return self->handle_message(hwnd, msg, wp, lp);
     }
@@ -555,6 +539,31 @@ private:
             }
             return 0;
 
+        case WM_POWERBROADCAST:
+            if (wp == PBT_POWERSETTINGCHANGE && lp != 0) {
+                const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
+                if (setting->DataLength >= sizeof(DWORD)) {
+                    DWORD value{};
+                    std::memcpy(&value, setting->Data, sizeof(DWORD));
+                    if (IsEqualGUID(setting->PowerSetting, lid_switch_guid)) {
+                        const bool open = (value != 0);
+                        if (has_lid_state_ && !lid_open_ && open) {
+                            state_->note_power_resume();
+                        }
+                        lid_open_ = open;
+                        has_lid_state_ = true;
+                    } else if (IsEqualGUID(setting->PowerSetting, console_display_guid)) {
+                        const bool on = (value != 0);
+                        if (has_display_state_ && !display_on_ && on) {
+                            state_->note_power_resume();
+                        }
+                        display_on_ = on;
+                        has_display_state_ = true;
+                    }
+                }
+            }
+            return TRUE;
+
         case WM_QUERYENDSESSION:
             return TRUE;
 
@@ -564,6 +573,14 @@ private:
 
         case WM_CLOSE:
             apply_registration(hwnd, false);
+            if (lid_notify_) {
+                UnregisterPowerSettingNotification(lid_notify_);
+                lid_notify_ = nullptr;
+            }
+            if (display_notify_) {
+                UnregisterPowerSettingNotification(display_notify_);
+                display_notify_ = nullptr;
+            }
             WTSUnRegisterSessionNotification(hwnd);
             DestroyWindow(hwnd);
             return 0;
@@ -580,7 +597,7 @@ private:
 
     void run() {
         const auto instance = GetModuleHandleW(nullptr);
-        constexpr wchar_t class_name[] = L"M720MapperWakeWindow";
+        constexpr wchar_t class_name[] = L"M720MapperSessionWindow";
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = wnd_proc;
@@ -589,7 +606,11 @@ private:
         RegisterClassExW(&wc);
 
         hwnd_ = CreateWindowExW(0, class_name, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
-        if (hwnd_) WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
+        if (hwnd_) {
+            WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
+            lid_notify_ = RegisterPowerSettingNotification(hwnd_, &lid_switch_guid, DEVICE_NOTIFY_WINDOW_HANDLE);
+            display_notify_ = RegisterPowerSettingNotification(hwnd_, &console_display_guid, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
         SetEvent(ready_.get());
         if (!hwnd_) return;
 
@@ -603,6 +624,12 @@ private:
     HANDLE stop_event_{};
     UniqueHandle ready_;
     HWND hwnd_{};
+    HPOWERNOTIFY lid_notify_{};
+    HPOWERNOTIFY display_notify_{};
+    bool has_lid_state_{};
+    bool lid_open_{true};
+    bool has_display_state_{};
+    bool display_on_{true};
     bool watching_{};
     std::vector<M720Handle> devices_;
     std::thread thread_;
@@ -610,7 +637,7 @@ private:
 
 class Monitor {
 public:
-    explicit Monitor(HANDLE stop_event) : raw_wake_(state_, stop_event) {
+    explicit Monitor(HANDLE stop_event) : session_window_(state_, stop_event) {
         const std::array<DEVPROPCOMPKEY, 3> requested{{
             {prop_name, DEVPROP_STORE_SYSTEM, nullptr},
             {prop_aep_device_address, DEVPROP_STORE_SYSTEM, nullptr},
@@ -664,7 +691,7 @@ public:
         CM_NOTIFY_FILTER cm_filter{};
         cm_filter.cbSize = sizeof(cm_filter);
         cm_filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
-        cm_filter.u.DeviceInterface.ClassGuid = gatt_service_guid;
+        cm_filter.u.DeviceInterface.ClassGuid = hid_interface_guid;
         CM_Register_Notification(&cm_filter, state_.get(), cm_notify_callback, &cm_notify_);
 
         power_params_.Callback = power_notify_callback;
@@ -673,101 +700,86 @@ public:
     }
 
     ~Monitor() {
-        raw_wake_.set_watching(false);
+        session_window_.set_watching(false);
         if (power_notify_) PowerUnregisterSuspendResumeNotification(power_notify_);
         if (cm_notify_) CM_Unregister_Notification(cm_notify_);
         if (query_) api_.close(query_);
     }
 
     MonitorState& state() const { return *state_; }
-    void set_raw_wake(bool watch) noexcept { raw_wake_.set_watching(watch); }
+    void set_raw_wake(bool watch) noexcept { session_window_.set_watching(watch); }
 
 private:
     DevQueryApi api_;
     std::shared_ptr<MonitorState> state_ = std::make_shared<MonitorState>();
-    RawInputWake raw_wake_;
+    SessionWindow session_window_;
     HDEVQUERY query_{};
     HCMNOTIFICATION cm_notify_{};
     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS power_params_{};
     HPOWERNOTIFY power_notify_{};
 };
 
-std::vector<std::wstring> enumerate_interface_paths(const GUID& interface_guid) {
+struct HidEndpoint {
+    std::wstring path;
+    std::wstring address;
+    USHORT usage_page{};
+    USHORT usage{};
+    USHORT input_len{};
+    USHORT output_len{};
+};
+
+bool is_logitech_hidpp_long(const std::wstring& path, HidEndpoint& out) {
+    UniqueHandle probe(CreateFileW(
+        path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+    if (!probe) return false;
+    PHIDP_PREPARSED_DATA ppd{};
+    if (!HidD_GetPreparsedData(probe.get(), &ppd) || !ppd) return false;
+    HIDP_CAPS caps{};
+    const auto status = HidP_GetCaps(ppd, &caps);
+    HidD_FreePreparsedData(ppd);
+    if (status != HIDP_STATUS_SUCCESS) return false;
+    if (caps.UsagePage != logitech_hidpp_usage_page ||
+        caps.Usage != logitech_hidpp_long_usage ||
+        caps.InputReportByteLength < HidReport{}.size() ||
+        caps.OutputReportByteLength < HidReport{}.size()) {
+        return false;
+    }
+    out.path = path;
+    out.address = hid_path_address(path);
+    out.usage_page = caps.UsagePage;
+    out.usage = caps.Usage;
+    out.input_len = caps.InputReportByteLength;
+    out.output_len = caps.OutputReportByteLength;
+    return !out.address.empty();
+}
+
+std::vector<HidEndpoint> find_hidpp_endpoints() {
     ULONG length{};
     auto cr = CM_Get_Device_Interface_List_SizeW(
-        &length, const_cast<GUID*>(&interface_guid), nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        &length, const_cast<GUID*>(&hid_interface_guid), nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
     if (cr != CR_SUCCESS || length <= 1) return {};
 
     std::vector<wchar_t> buffer(length);
     cr = CM_Get_Device_Interface_ListW(
-        const_cast<GUID*>(&interface_guid), nullptr, buffer.data(), length, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        const_cast<GUID*>(&hid_interface_guid), nullptr, buffer.data(), length, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
     if (cr != CR_SUCCESS) return {};
 
-    std::vector<std::wstring> results;
+    std::vector<HidEndpoint> results;
     for (const wchar_t* p = buffer.data(); *p != L'\0'; p += std::wcslen(p) + 1) {
         auto lowered = to_lower_ascii(p);
-        if (lowered.find(L"bthledevice#") != std::wstring::npos && !path_address(lowered).empty()) {
-            results.push_back(std::move(lowered));
+        if (hid_path_address(lowered).empty()) continue;
+        HidEndpoint endpoint{};
+        if (is_logitech_hidpp_long(lowered, endpoint)) {
+            results.push_back(std::move(endpoint));
         }
     }
     return results;
 }
 
-std::vector<std::wstring> candidate_paths() {
-    std::vector<std::wstring> prioritized;
-    std::vector<std::wstring> fallback;
-    for (const auto& type : {gatt_service_guid, ble_device_guid}) {
-        for (auto& path : enumerate_interface_paths(type)) {
-            if (path.find(logitech_service_prefix) != std::wstring::npos) {
-                prioritized.push_back(std::move(path));
-            } else {
-                fallback.push_back(std::move(path));
-            }
-        }
-    }
-    prioritized.insert(prioritized.end(),
-        std::make_move_iterator(fallback.begin()), std::make_move_iterator(fallback.end()));
-    return prioritized;
-}
-
-UniqueHandle open_device(const std::wstring& path) {
+UniqueHandle open_hid_overlapped(const std::wstring& path) {
     return UniqueHandle(CreateFileW(
         path.c_str(), GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
-}
-
-bool uuid_is(const BTH_LE_UUID& uuid, const GUID& match) {
-    return !uuid.IsShortUuid && IsEqualGUID(uuid.Value.LongUuid, match);
-}
-
-std::vector<BTH_LE_GATT_SERVICE> query_services(HANDLE device) {
-    USHORT count{};
-    if (BluetoothGATTGetServices(device, 0, nullptr, &count, 0) != more_data || !count) return {};
-    std::vector<BTH_LE_GATT_SERVICE> items(count);
-    if (BluetoothGATTGetServices(device, count, items.data(), &count, 0) != S_OK) return {};
-    items.resize(count);
-    return items;
-}
-
-std::vector<BTH_LE_GATT_CHARACTERISTIC> query_characteristics(HANDLE device, BTH_LE_GATT_SERVICE& service) {
-    USHORT count{};
-    if (BluetoothGATTGetCharacteristics(device, &service, 0, nullptr, &count, 0) != more_data || !count) return {};
-    std::vector<BTH_LE_GATT_CHARACTERISTIC> items(count);
-    if (BluetoothGATTGetCharacteristics(device, &service, count, items.data(), &count, 0) != S_OK) return {};
-    items.resize(count);
-    return items;
-}
-
-std::optional<BTH_LE_GATT_CHARACTERISTIC> find_characteristic(HANDLE device) {
-    for (auto& service : query_services(device)) {
-        if (!uuid_is(service.ServiceUuid, logitech_service_guid)) continue;
-        for (const auto& value : query_characteristics(device, service)) {
-            if (uuid_is(value.CharacteristicUuid, logitech_value_guid) && value.IsWritable && value.IsNotifiable) {
-                return value;
-            }
-        }
-    }
-    return std::nullopt;
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
 }
 
 INPUT make_key_input(WORD vk, DWORD flags = 0) {
@@ -802,372 +814,291 @@ void send_shortcut(Cid cid, const Log& log) {
     }
 }
 
-struct Notifications {
-    UniqueHandle reply_event{create_event(false)};
-    std::shared_ptr<Link> link;
-    std::mutex mutex;
-    Byte feature{}, address{};
-    std::optional<Packet> reply;
-    std::optional<Buttons> buttons;
-    Log log;
-    std::function<void(const Packet&)> raw_listener;
-};
-
-// Native GATT callbacks receive a numeric token, never a raw owning pointer.
-std::mutex callback_mutex;
-std::unordered_map<std::uintptr_t, std::weak_ptr<Notifications>> callbacks;
-std::atomic<std::uintptr_t> next_callback{1};
-
-void CALLBACK gatt_notification_callback(BTH_LE_GATT_EVENT_TYPE type, PVOID data, PVOID context) noexcept {
-    try {
-        if (type != CharacteristicValueChangedEvent || !data) return;
-        const auto& changed = *static_cast<BLUETOOTH_GATT_VALUE_CHANGED_EVENT*>(data);
-        if (!changed.CharacteristicValue || changed.CharacteristicValue->DataSize != Packet{}.size()) return;
-
-        std::shared_ptr<Notifications> state;
-        {
-            std::scoped_lock lock(callback_mutex);
-            const auto entry = callbacks.find(reinterpret_cast<std::uintptr_t>(context));
-            if (entry != callbacks.end()) state = entry->second.lock();
-        }
-        if (!state) return;
-
-        Packet packet{};
-        std::memcpy(packet.data(), changed.CharacteristicValue->Data, packet.size());
-
-        std::array<Cid, targets.size()> presses{};
-        bool has_presses = false;
-        Log log_copy;
-        std::function<void(const Packet&)> raw_listener_copy;
-        {
-            std::scoped_lock lock(state->mutex);
-            if (state->link && state->link->lost()) return;
-            if (state->address && !state->reply && classify(packet, state->feature, state->address) != Reply::unrelated) {
-                state->reply = packet;
-                SetEvent(state->reply_event.get());
-                return;
-            }
-            if ((packet[1] & 0x0F) == 0) {
-                if (state->buttons) {
-                    presses = state->buttons->update(packet);
-                    has_presses = true;
-                    log_copy = state->log;
-                } else if (state->raw_listener) {
-                    raw_listener_copy = state->raw_listener;
-                }
-            }
-        }
-
-        // Dispatch SendInput / listener outside state->mutex to keep callback latency minimal.
-        if (has_presses) {
-            for (const auto cid : presses) {
-                if (cid) send_shortcut(cid, log_copy);
-            }
-        } else if (raw_listener_copy) {
-            raw_listener_copy(packet);
-        }
-    } catch (...) {
-        // Never allow an exception to cross the native callback boundary.
-    }
-}
-
 struct DeviceCache {
     std::wstring path;
-    BTH_LE_GATT_CHARACTERISTIC characteristic{};
-    BTH_LE_GATT_DESCRIPTOR cccd_descriptor{};
-    bool has_cccd_descriptor{};
-    // M720 BLE resets notification subscription on Easy-Switch even while Windows caches CCCD=true.
-    // Rewriting CCCD proactively on reconnects avoids a wasted 250ms first-packet timeout.
-    bool always_write_cccd{true};
-    Byte feature_index{};
+    Byte feature_1b04{};
+    Byte feature_1d4b{};
     Byte hidpp_major{};
     Byte hidpp_minor{};
     Byte feature_version{};
     bool has_feature{};
     Snapshot baseline{};
     bool has_baseline{};
-    bool disable_write_no_resp{};
-    // Forces a full CCCD (0->1) + divert (0->1) reset on cold boot, timeout recovery, and resume/unlock.
-    bool needs_full_reset{true};
 };
 
-class Transport {
+// Pure Win32 overlapped HID++ 2.0 transport over Windows' kernel HidBthLE driver
+// (UsagePage 0xFF43, Usage 0x0202, 20-byte long reports). No BluetoothGATT/CCCD APIs needed.
+class HidTransport {
 public:
-    Transport(UniqueHandle device, BTH_LE_GATT_CHARACTERISTIC value, std::shared_ptr<Link> link,
-              std::wstring path, bool disable_write_no_resp = false)
-        : device_(std::move(device)), value_(value), path_(std::move(path)),
-          state_(std::make_shared<Notifications>()), callback_id_(next_callback.fetch_add(1)),
-          force_write_with_response_(disable_write_no_resp) {
-        state_->link = std::move(link);
+    HidTransport(UniqueHandle device, std::shared_ptr<Link> link, std::wstring path)
+        : device_(std::move(device)), link_(std::move(link)), path_(std::move(path)),
+          cancel_event_(create_event(true)),
+          io_error_event_(create_event(true)),
+          reconnected_event_(create_event(true)),
+          reply_event_(create_event(false)),
+          write_event_(create_event(true)) {
+        reader_thread_ = std::thread([this] { reader_loop(); });
     }
 
-    ~Transport() {
+    ~HidTransport() {
         clear_handlers();
-        unregister();
+        SetEvent(cancel_event_.get());
+        CancelIoEx(device_.get(), nullptr);
+        if (reader_thread_.joinable()) reader_thread_.join();
     }
 
-    void register_event() {
-        check_link();
-        if (registration_handle_) return;
-        {
-            std::scoped_lock lock(callback_mutex);
-            callbacks.emplace(callback_id_, state_);
-        }
-        registration_.NumCharacteristics = 1;
-        registration_.Characteristics[0] = value_;
-        const auto result = BluetoothGATTRegisterEvent(
-            device_.get(), CharacteristicValueChangedEvent, &registration_,
-            gatt_notification_callback, reinterpret_cast<PVOID>(callback_id_), &registration_handle_, 0);
-        if (result != S_OK) {
-            unregister();
-            check_gatt(result, "BluetoothGATTRegisterEvent");
-        }
-    }
-
-    bool lost() const { return state_->link && state_->link->lost(); }
-    HANDLE lost_event() const { return state_->link->lost_event.get(); }
-    const std::shared_ptr<Link>& link() const { return state_->link; }
+    bool lost() const { return (link_ && link_->lost()) || signaled(io_error_event_.get()); }
+    HANDLE lost_event() const { return link_ ? link_->lost_event.get() : io_error_event_.get(); }
+    HANDLE io_error_event() const { return io_error_event_.get(); }
+    HANDLE reconnected_event() const { return reconnected_event_.get(); }
+    const std::shared_ptr<Link>& link() const { return link_; }
     const std::wstring& path() const { return path_; }
-    const BTH_LE_GATT_CHARACTERISTIC& characteristic() const { return value_; }
-    bool write_no_resp_disabled() const { return force_write_with_response_; }
+
+    void set_wireless_status_feature(Byte feature_1d4b) {
+        std::scoped_lock lock(mutex_);
+        feature_1d4b_ = feature_1d4b;
+    }
 
     void set_button_handler(Byte feature, const Log& log) {
-        std::scoped_lock lock(state_->mutex);
-        state_->raw_listener = {};
-        state_->buttons.emplace(feature);
-        state_->log = log;
+        std::scoped_lock lock(mutex_);
+        raw_listener_ = {};
+        buttons_.emplace(feature);
+        log_ = log;
     }
 
     void set_raw_listener(std::function<void(const Packet&)> callback) {
-        std::scoped_lock lock(state_->mutex);
-        state_->buttons.reset();
-        state_->raw_listener = std::move(callback);
+        std::scoped_lock lock(mutex_);
+        buttons_.reset();
+        raw_listener_ = std::move(callback);
     }
 
     void clear_handlers() {
-        std::scoped_lock lock(state_->mutex);
-        state_->buttons.reset();
-        state_->raw_listener = {};
-        state_->log = {};
+        std::scoped_lock lock(mutex_);
+        buttons_.reset();
+        raw_listener_ = {};
+        log_ = {};
     }
 
-    Packet transact(Byte feature, Byte function, std::span<const Byte> parameters,
-                    DWORD timeout_ms = reply_ms_cold, bool allow_no_response = false) {
+    Packet transact(Byte feature, Byte function, std::span<const Byte> parameters, DWORD timeout_ms = reply_ms_cold) {
         check_link();
         const Byte id = software_id_;
         software_id_ = (id == 0x0F) ? 1 : static_cast<Byte>(id + 1);
         const auto packet = request(feature, function, id, parameters);
         const auto function_address = packet[1];
         {
-            std::scoped_lock lock(state_->mutex);
-            state_->feature = feature;
-            state_->address = function_address;
-            state_->reply.reset();
-            ResetEvent(state_->reply_event.get());
+            std::scoped_lock lock(mutex_);
+            pending_feature_ = feature;
+            pending_address_ = function_address;
+            reply_.reset();
+            ResetEvent(reply_event_.get());
         }
         try {
-            write(packet, allow_no_response);
-            const auto reply_event = state_->reply_event.get();
-            const bool received = state_->link
-                ? wait_any(std::array{lost_event(), reply_event}, timeout_ms) == WAIT_OBJECT_0 + 1
-                : wait_any(std::array{reply_event}, timeout_ms) == WAIT_OBJECT_0;
+            write_report(packet);
+            std::array<HANDLE, 3> handles{};
+            std::size_t count = 0;
+            handles[count++] = reply_event_.get();
+            handles[count++] = io_error_event_.get();
+            if (link_) handles[count++] = link_->lost_event.get();
+
+            const auto res = wait_any(std::span<const HANDLE>{handles.data(), count}, timeout_ms);
             check_link();
-            if (!received) {
+            if (res != WAIT_OBJECT_0) {
                 throw TransportError(std::format(
                     "HID++ timed out for feature 0x{:02X}, function {}.", feature, function));
             }
-            std::scoped_lock lock(state_->mutex);
-            const auto response = state_->reply.value();
-            state_->address = 0;
+            std::scoped_lock lock(mutex_);
+            const auto response = reply_.value();
+            pending_address_ = 0;
             if (classify(response, feature, function_address) == Reply::device_error) {
                 throw TransportError(std::format(
                     "HID++ error 0x{:02X} for feature 0x{:02X}, function {}.", response[3], feature, function));
             }
             return response;
         } catch (...) {
-            std::scoped_lock lock(state_->mutex);
-            state_->address = 0;
+            std::scoped_lock lock(mutex_);
+            pending_address_ = 0;
             throw;
         }
     }
 
-    Packet transact(Byte feature, Byte function, std::initializer_list<Byte> parameters,
-                    DWORD timeout_ms = reply_ms_cold, bool allow_no_response = false) {
-        return transact(feature, function, std::span<const Byte>{parameters.begin(), parameters.size()},
-                        timeout_ms, allow_no_response);
-    }
-
-    void ensure_notifications(BTH_LE_GATT_DESCRIPTOR* cached_descriptor = nullptr,
-                              bool* has_cached = nullptr, bool force_write = false, bool toggle_reset = false) {
-        check_link();
-        if (cached_descriptor && has_cached && *has_cached &&
-            cached_descriptor->DescriptorType == ClientCharacteristicConfiguration) {
-            descriptor_ = *cached_descriptor;
-            has_descriptor_ = true;
-        } else if (!has_descriptor_) {
-            USHORT count{};
-            const auto first = BluetoothGATTGetDescriptors(device_.get(), &value_, 0, nullptr, &count, 0);
-            if (first != more_data || !count) {
-                throw TransportError(std::format(
-                    "Could not enumerate GATT notification descriptors (0x{:08X}).", static_cast<unsigned>(first)));
-            }
-            std::vector<BTH_LE_GATT_DESCRIPTOR> descriptors(count);
-            check_gatt(BluetoothGATTGetDescriptors(device_.get(), &value_, count, descriptors.data(), &count, 0),
-                "BluetoothGATTGetDescriptors");
-            const auto last = descriptors.begin() + count;
-            const auto found = std::find_if(descriptors.begin(), last, [](const auto& d) {
-                return d.DescriptorType == ClientCharacteristicConfiguration;
-            });
-            if (found == last) throw TransportError("GATT notification descriptor was not found.");
-            descriptor_ = *found;
-            has_descriptor_ = true;
-            if (cached_descriptor && has_cached) {
-                *cached_descriptor = descriptor_;
-                *has_cached = true;
-            }
-        }
-
-        // Always read cached CCCD first so cccd_ preserves the original descriptor metadata.
-        {
-            USHORT required{};
-            const auto size_res = BluetoothGATTGetDescriptorValue(device_.get(), &descriptor_, 0, nullptr, &required, 0);
-            if (size_res == more_data && required >= sizeof(BTH_LE_GATT_DESCRIPTOR_VALUE)) {
-                auto buffer = aligned_storage(required);
-                auto* current = reinterpret_cast<PBTH_LE_GATT_DESCRIPTOR_VALUE>(buffer.data());
-                if (BluetoothGATTGetDescriptorValue(device_.get(), &descriptor_, required, current, &required, 0) == S_OK) {
-                    if (!force_write && !toggle_reset && current->ClientCharacteristicConfiguration.IsSubscribeToNotification) {
-                        register_event();
-                        return;
-                    }
-                    if (!cccd_) cccd_ = *current;
-                }
-            }
-        }
-
-        BTH_LE_GATT_DESCRIPTOR_VALUE desc_val{};
-        if (cccd_) {
-            desc_val = *cccd_;
-        } else {
-            desc_val.DescriptorType = ClientCharacteristicConfiguration;
-            desc_val.DescriptorUuid = descriptor_.DescriptorUuid;
-            cccd_ = desc_val; // original assumed disabled if cache unreadable
-        }
-        desc_val.DescriptorType = ClientCharacteristicConfiguration;
-        desc_val.DescriptorUuid = descriptor_.DescriptorUuid;
-
-        if (toggle_reset) {
-            // Toggle CCCD 0 -> 1 to force Windows BthLEEnum.sys to transmit real ATT Write Requests
-            // over the BLE radio and flush any wedged kernel/firmware notification subscription.
-            desc_val.ClientCharacteristicConfiguration.IsSubscribeToNotification = FALSE;
-            desc_val.ClientCharacteristicConfiguration.IsSubscribeToIndication = FALSE;
-            check_link();
-            BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &desc_val, 0);
-            Sleep(20);
-        }
-
-        desc_val.ClientCharacteristicConfiguration.IsSubscribeToNotification = TRUE;
-        check_link();
-        check_gatt(BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &desc_val, 0),
-            "BluetoothGATTSetDescriptorValue");
-        // Register the GATT event callback AFTER CCCD is enabled (recommended Win32 BLE order).
-        register_event();
-    }
-
-    void restore_notifications() {
-        if (!cccd_ || !has_descriptor_ || lost()) return;
-        check_gatt(BluetoothGATTSetDescriptorValue(device_.get(), &descriptor_, &*cccd_, 0),
-            "Restore GATT notification descriptor");
-        cccd_.reset();
+    Packet transact(Byte feature, Byte function, std::initializer_list<Byte> parameters, DWORD timeout_ms = reply_ms_cold) {
+        return transact(feature, function, std::span<const Byte>{parameters.begin(), parameters.size()}, timeout_ms);
     }
 
 private:
-    void unregister() noexcept {
-        {
-            std::scoped_lock lock(callback_mutex);
-            callbacks.erase(callback_id_);
-        }
-        if (registration_handle_) {
-            BluetoothGATTUnregisterEvent(registration_handle_, 0);
-            registration_handle_ = nullptr;
-        }
-    }
-
     void check_link() const {
-        if (lost()) throw TransportError("The Bluetooth link was lost.");
+        if (link_ && link_->lost()) throw TransportError("The Bluetooth link was lost.");
+        if (signaled(io_error_event_.get())) throw TransportError("The HID transport was closed or disconnected.");
     }
 
-    void write(const Packet& packet, bool allow_no_response) {
-        constexpr auto offset = offsetof(BTH_LE_GATT_CHARACTERISTIC_VALUE, Data);
-        alignas(BTH_LE_GATT_CHARACTERISTIC_VALUE) std::array<std::byte, offset + Packet{}.size()> buffer{};
-        auto* value = reinterpret_cast<PBTH_LE_GATT_CHARACTERISTIC_VALUE>(buffer.data());
-        value->DataSize = static_cast<ULONG>(packet.size());
-        std::memcpy(buffer.data() + offset, packet.data(), packet.size());
+    void write_report(const Packet& packet) {
         check_link();
-
-        if (allow_no_response && value_.IsWritableWithoutResponse && !force_write_with_response_) {
-            const auto fast_hr = BluetoothGATTSetCharacteristicValue(
-                device_.get(), &value_, value, 0, BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE);
-            if (fast_hr == S_OK) return;
-            check_link();
-            force_write_with_response_ = true;
+        const auto report = to_hid_report(packet);
+        OVERLAPPED ov{};
+        ResetEvent(write_event_.get());
+        ov.hEvent = write_event_.get();
+        DWORD written{};
+        const BOOL ok = WriteFile(device_.get(), report.data(), static_cast<DWORD>(report.size()), &written, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_GEN_FAILURE || err == ERROR_INVALID_HANDLE) {
+                    SetEvent(io_error_event_.get());
+                }
+                throw TransportError(std::format("HID WriteFile failed (error {}).", err));
+            }
+            std::array<HANDLE, 3> handles{};
+            std::size_t count = 0;
+            handles[count++] = write_event_.get();
+            handles[count++] = io_error_event_.get();
+            if (link_) handles[count++] = link_->lost_event.get();
+            const auto res = wait_any(std::span<const HANDLE>{handles.data(), count}, write_timeout_ms);
+            if (res != WAIT_OBJECT_0) {
+                CancelIoEx(device_.get(), &ov);
+                DWORD ignored{};
+                GetOverlappedResult(device_.get(), &ov, &ignored, TRUE);
+                check_link();
+                throw TransportError("HID WriteFile timed out.");
+            }
+            if (!GetOverlappedResult(device_.get(), &ov, &written, FALSE)) {
+                const DWORD ov_err = GetLastError();
+                if (ov_err == ERROR_DEVICE_NOT_CONNECTED || ov_err == ERROR_GEN_FAILURE) {
+                    SetEvent(io_error_event_.get());
+                }
+                throw TransportError(std::format("HID WriteFile overlapped failed (error {}).", ov_err));
+            }
         }
-        check_gatt(BluetoothGATTSetCharacteristicValue(device_.get(), &value_, value, 0, 0),
-            "BluetoothGATTSetCharacteristicValue");
+        if (written != report.size()) {
+            throw TransportError(std::format("HID WriteFile wrote {} of {} bytes.", written, report.size()));
+        }
+    }
+
+    void reader_loop() noexcept {
+        try {
+            auto read_event = create_event(true);
+            std::array<Byte, 64> rx{};
+            while (!signaled(cancel_event_.get())) {
+                OVERLAPPED ov{};
+                ResetEvent(read_event.get());
+                ov.hEvent = read_event.get();
+                DWORD got{};
+                const BOOL ok = ReadFile(device_.get(), rx.data(), static_cast<DWORD>(HidReport{}.size()), &got, &ov);
+                if (!ok) {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        const std::array handles{cancel_event_.get(), read_event.get()};
+                        const auto res = WaitForMultipleObjects(2, handles.data(), FALSE, INFINITE);
+                        if (res == WAIT_OBJECT_0 || signaled(cancel_event_.get())) {
+                            CancelIoEx(device_.get(), &ov);
+                            DWORD ignored{};
+                            GetOverlappedResult(device_.get(), &ov, &ignored, TRUE);
+                            break;
+                        }
+                        if (res != WAIT_OBJECT_0 + 1 || !GetOverlappedResult(device_.get(), &ov, &got, FALSE)) {
+                            if (!signaled(cancel_event_.get())) SetEvent(io_error_event_.get());
+                            break;
+                        }
+                    } else {
+                        if (!signaled(cancel_event_.get())) SetEvent(io_error_event_.get());
+                        break;
+                    }
+                }
+
+                if (got < HidReport{}.size()) continue;
+                Packet packet{};
+                if (!from_hid_report(std::span<const Byte>{rx.data(), got}, packet)) continue;
+
+                std::array<Cid, targets.size()> presses{};
+                bool has_presses = false;
+                Log log_copy;
+                std::function<void(const Packet&)> raw_listener_copy;
+                {
+                    std::scoped_lock lock(mutex_);
+                    if (link_ && link_->lost()) continue;
+                    if (pending_address_ && !reply_ &&
+                        classify(packet, pending_feature_, pending_address_) != Reply::unrelated) {
+                        reply_ = packet;
+                        SetEvent(reply_event_.get());
+                        continue;
+                    }
+                    if ((packet[1] & 0x0F) == 0) {
+                        if (is_wireless_reconnect(packet, feature_1d4b_)) {
+                            SetEvent(reconnected_event_.get());
+                            continue;
+                        }
+                        if (buttons_) {
+                            presses = buttons_->update(packet);
+                            has_presses = true;
+                            log_copy = log_;
+                        } else if (raw_listener_) {
+                            raw_listener_copy = raw_listener_;
+                        }
+                    }
+                }
+
+                if (has_presses) {
+                    for (const auto cid : presses) {
+                        if (cid) send_shortcut(cid, log_copy);
+                    }
+                } else if (raw_listener_copy) {
+                    raw_listener_copy(packet);
+                }
+            }
+        } catch (...) {
+            if (!signaled(cancel_event_.get())) SetEvent(io_error_event_.get());
+        }
     }
 
     UniqueHandle device_;
-    BTH_LE_GATT_CHARACTERISTIC value_;
+    std::shared_ptr<Link> link_;
     std::wstring path_;
-    std::shared_ptr<Notifications> state_;
-    std::uintptr_t callback_id_;
-    BLUETOOTH_GATT_VALUE_CHANGED_EVENT_REGISTRATION registration_{};
-    BLUETOOTH_GATT_EVENT_HANDLE registration_handle_{};
-    BTH_LE_GATT_DESCRIPTOR descriptor_{};
-    bool has_descriptor_{};
-    std::optional<BTH_LE_GATT_DESCRIPTOR_VALUE> cccd_;
-    bool force_write_with_response_{};
+    UniqueHandle cancel_event_;
+    UniqueHandle io_error_event_;
+    UniqueHandle reconnected_event_;
+    UniqueHandle reply_event_;
+    UniqueHandle write_event_;
+    std::mutex mutex_;
+    Byte pending_feature_{};
+    Byte pending_address_{};
+    Byte feature_1d4b_{};
+    std::optional<Packet> reply_;
+    std::optional<Buttons> buttons_;
+    Log log_;
+    std::function<void(const Packet&)> raw_listener_;
     Byte software_id_{0x0D};
+    std::thread reader_thread_;
 };
 
-std::unique_ptr<Transport> connect_device(
+std::unique_ptr<HidTransport> connect_device(
     MonitorState* monitor,
     std::unordered_map<std::wstring, DeviceCache>* cache,
     bool* candidate_online = nullptr) {
-    // Fast path: try opening cached Logitech GATT service path directly (zero CM enumeration).
+    // Fast path: reopen cached HID++ COL03 path directly (zero CM enumeration).
     if (monitor && cache) {
         for (auto& [address, entry] : *cache) {
             if (entry.path.empty()) continue;
             auto link = monitor->acquire(address);
             if (!link) continue;
             if (candidate_online) *candidate_online = true;
-            auto device = open_device(entry.path);
-            if (!device || link->lost()) continue;
-            try {
-                return std::make_unique<Transport>(
-                    std::move(device), entry.characteristic, std::move(link), entry.path, entry.disable_write_no_resp);
-            } catch (const TransportError&) {
+            auto device = open_hid_overlapped(entry.path);
+            if (!device || link->lost()) {
                 entry.path.clear();
+                continue;
             }
+            return std::make_unique<HidTransport>(std::move(device), std::move(link), entry.path);
         }
     }
 
-    for (const auto& path : candidate_paths()) {
-        const auto address = path_address(path);
-        auto link = monitor ? monitor->acquire(address) : nullptr;
+    for (const auto& endpoint : find_hidpp_endpoints()) {
+        auto link = monitor ? monitor->acquire(endpoint.address) : nullptr;
         if (monitor && !link) continue;
         if (candidate_online) *candidate_online = true;
-        auto device = open_device(path);
+        auto device = open_hid_overlapped(endpoint.path);
         if (!device || (link && link->lost())) continue;
-        const auto characteristic = find_characteristic(device.get());
-        if (!characteristic || (link && link->lost())) continue;
-        bool disable_no_resp = false;
-        if (cache && !address.empty()) {
-            auto& entry = (*cache)[address];
-            entry.path = path;
-            entry.characteristic = *characteristic;
-            disable_no_resp = entry.disable_write_no_resp;
+        if (cache && !endpoint.address.empty()) {
+            (*cache)[endpoint.address].path = endpoint.path;
         }
-        return std::make_unique<Transport>(std::move(device), *characteristic, std::move(link), path, disable_no_resp);
+        return std::make_unique<HidTransport>(std::move(device), std::move(link), endpoint.path);
     }
     return {};
 }
@@ -1175,48 +1106,63 @@ std::unique_ptr<Transport> connect_device(
 struct FeatureInfo {
     Byte hidpp_major{};
     Byte hidpp_minor{};
-    Byte feature_index{};
+    Byte feature_1b04{};
     Byte feature_version{};
+    Byte feature_1d4b{};
 };
 
-FeatureInfo read_feature(Transport& transport, bool allow_no_response) {
+FeatureInfo read_feature(HidTransport& transport) {
     const auto challenge = static_cast<Byte>(1 + (GetTickCount64() & 0x7F));
-    const auto ping = transport.transact(0, 1, {0, 0, challenge}, reply_ms_cold, allow_no_response);
+    const auto ping = transport.transact(0, 1, {0, 0, challenge}, reply_ms_cold);
     if (ping[2] < 2 || ping[4] != challenge) throw TransportError("Invalid HID++ root ping.");
-    const auto response = transport.transact(0, 0, {0x1B, 0x04}, reply_ms_cold, allow_no_response);
-    if (!response[2]) throw TransportError("HID++ feature 0x1B04 was not found.");
-    return FeatureInfo{ping[2], ping[3], response[2], response[4]};
+    const auto f1b04 = transport.transact(0, 0, {0x1B, 0x04}, reply_ms_cold);
+    if (!f1b04[2]) throw TransportError("HID++ feature 0x1B04 was not found.");
+    Byte f1d4b_index{};
+    try {
+        const auto f1d4b = transport.transact(0, 0, {0x1D, 0x4B}, reply_ms_fast);
+        f1d4b_index = f1d4b[2];
+    } catch (const TransportError&) {
+        // Optional feature.
+    }
+    return FeatureInfo{ping[2], ping[3], f1b04[2], f1b04[4], f1d4b_index};
 }
 
-Reporting read_reporting(Transport& transport, Byte feature, Cid cid, DWORD timeout_ms, bool allow_no_response) {
+Reporting read_reporting(HidTransport& transport, Byte feature, Cid cid, DWORD timeout_ms) {
     const auto response = transport.transact(
-        feature, 2, {static_cast<Byte>(cid >> 8), static_cast<Byte>(cid & 0xFF)}, timeout_ms, allow_no_response);
+        feature, 2, {static_cast<Byte>(cid >> 8), static_cast<Byte>(cid & 0xFF)}, timeout_ms);
     const auto state = reporting(response);
     if (state.cid != cid) throw TransportError(std::format("Invalid reporting response for CID 0x{:04X}.", cid));
     return state;
 }
 
-Snapshot read_snapshot(Transport& transport, Byte feature, bool allow_no_response) {
+Snapshot read_snapshot(HidTransport& transport, Byte feature) {
     Snapshot snapshot{};
     for (std::size_t i = 0; i < targets.size(); ++i) {
-        snapshot[i] = read_reporting(transport, feature, targets[i], reply_ms_cold, allow_no_response);
+        snapshot[i] = read_reporting(transport, feature, targets[i], reply_ms_cold);
     }
     return snapshot;
 }
 
-void set_divert(Transport& transport, Byte feature, Reporting baseline, bool enabled,
-                bool verify_readback, DWORD timeout_ms, bool allow_no_response) {
+void set_divert(HidTransport& transport, Byte feature, Reporting baseline, bool enabled,
+                bool verify_readback, DWORD timeout_ms) {
     const auto params = set_reporting_params(baseline.cid, enabled);
-    transport.transact(feature, 3, params, timeout_ms, allow_no_response);
+    transport.transact(feature, 3, params, timeout_ms);
     if (verify_readback) {
-        const auto state = read_reporting(transport, feature, baseline.cid, timeout_ms, allow_no_response);
+        const auto state = read_reporting(transport, feature, baseline.cid, timeout_ms);
         if (state.flags != baseline.with_divert(enabled) || state.remap != baseline.remap) {
             throw TransportError(std::format("Unexpected reporting state for CID 0x{:04X}.", baseline.cid));
         }
     }
 }
 
-void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
+void arm_all(HidTransport& transport, Byte feature, ReportingPlan& plan, HANDLE stop,
+             bool verify_readback, DWORD timeout_ms) {
+    while (plan.has_unarmed() && !signaled(stop) && !transport.lost()) {
+        set_divert(transport, feature, plan.next_to_arm(), true, verify_readback, timeout_ms);
+    }
+}
+
+void mapped_session(HidTransport& transport, Monitor& monitor, DeviceCache& cache,
                     HANDLE stop, HANDLE active, const Log& log) {
     const auto t0 = GetTickCount64();
     std::optional<ReportingPlan> plan;
@@ -1226,126 +1172,119 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
 
     try {
         const bool is_reconnect = cache.has_feature && cache.has_baseline;
-        const bool full_reset = cache.needs_full_reset || !is_reconnect;
-        // Write CCCD proactively and register GATT event AFTER CCCD is active.
-        // On cold boot, timeout recovery, or power resume/unlock, toggle CCCD 0 -> 1 to guarantee
-        // real over-the-air ATT writes and reset any stalled notification pipeline.
-        transport.ensure_notifications(
-            &cache.cccd_descriptor, &cache.has_cccd_descriptor, cache.always_write_cccd, full_reset);
-
-        // Try fast reconnect path when feature index & baseline are already cached for this mouse.
-        // Always use standard GATT Write Request (allow_no_response = false) so ATT flow control
-        // stays reliable and never stalls unsolicited M720 button notifications.
         if (is_reconnect) {
-            feature = cache.feature_index;
-            try {
-                plan.emplace(cache.baseline);
-                // Install button handler BEFORE sending diverts so buttons respond immediately as armed.
-                transport.set_button_handler(feature, log);
-                while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
-                    const auto target = plan->next_to_arm();
-                    if (full_reset) {
-                        // Cleanly transition 0 -> 1 in M720 0x1B04 firmware after sleep/unlock/timeout.
-                        set_divert(transport, feature, target, false,
-                                   /*verify_readback=*/false, reply_ms_fast, /*allow_no_response=*/false);
-                    }
-                    set_divert(transport, feature, target, true,
-                               /*verify_readback=*/false, reply_ms_fast, /*allow_no_response=*/false);
-                }
-                used_fast_path = true;
-            } catch (const TransportError& first_err) {
-                if (signaled(stop) || transport.lost()) throw;
-                // Do not reuse a timed-out Transport handle or overwrite cached baseline with
-                // partially-diverted flags: close this handle cleanly and let run_mapper reopen fresh.
-                log(std::format("Fast reconnect failed ({}). Reopening GATT handle.", first_err.what()));
-                transport.clear_handlers();
-                plan.reset();
-                cache.has_feature = false;
-                cache.needs_full_reset = true;
-                throw;
-            }
-        }
-
-        if (!used_fast_path && !signaled(stop) && !transport.lost()) {
-            const auto info = read_feature(transport, /*allow_no_response=*/false);
-            feature = info.feature_index;
-            cache.feature_index = info.feature_index;
+            feature = cache.feature_1b04;
+            transport.set_wireless_status_feature(cache.feature_1d4b);
+            plan.emplace(cache.baseline);
+            transport.set_button_handler(feature, log);
+            arm_all(transport, feature, *plan, stop, /*verify_readback=*/false, reply_ms_fast);
+            used_fast_path = true;
+        } else {
+            const auto info = read_feature(transport);
+            feature = info.feature_1b04;
+            cache.feature_1b04 = info.feature_1b04;
+            cache.feature_1d4b = info.feature_1d4b;
             cache.hidpp_major = info.hidpp_major;
             cache.hidpp_minor = info.hidpp_minor;
             cache.feature_version = info.feature_version;
             cache.has_feature = true;
+            transport.set_wireless_status_feature(cache.feature_1d4b);
 
             if (!cache.has_baseline) {
-                cache.baseline = read_snapshot(transport, feature, /*allow_no_response=*/false);
+                cache.baseline = read_snapshot(transport, feature);
                 cache.has_baseline = true;
             }
             plan.emplace(cache.baseline);
-
             transport.set_button_handler(feature, log);
-            while (plan->has_unarmed() && !signaled(stop) && !transport.lost()) {
-                const auto target = plan->next_to_arm();
-                if (full_reset) {
-                    set_divert(transport, feature, target, false,
-                               /*verify_readback=*/false, reply_ms_cold, /*allow_no_response=*/false);
-                }
-                set_divert(transport, feature, target, true,
-                           /*verify_readback=*/true, reply_ms_cold, /*allow_no_response=*/false);
-            }
+            arm_all(transport, feature, *plan, stop, /*verify_readback=*/true, reply_ms_cold);
         }
 
-        cache.disable_write_no_resp = transport.write_no_resp_disabled();
-
         if (!signaled(stop) && !transport.lost()) {
-            cache.needs_full_reset = false;
             const auto elapsed_ms = GetTickCount64() - t0;
             const char* wake_via = transport.link()->woke_by_raw ? "raw" : "aep";
             monitor.set_raw_wake(false);
             SetEvent(active);
             if (used_fast_path) {
-                log(std::format("Active ({}/{}, {} ms): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
-                    full_reset ? "reset" : "fast", wake_via, elapsed_ms));
+                log(std::format("Active (hid/fast/{}, {} ms): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
+                    wake_via, elapsed_ms));
             } else {
-                log(std::format("Active (cold/{}, {} ms, HID++ {}.{}, 0x1B04@0x{:02X} v{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
-                    wake_via, elapsed_ms, cache.hidpp_major, cache.hidpp_minor, cache.feature_index, cache.feature_version));
+                log(std::format("Active (hid/cold/{}, {} ms, HID++ {}.{}, 0x1B04@0x{:02X} v{}): Forward=Ctrl+C, Back=Ctrl+V, Thumb=Print Screen.",
+                    wake_via, elapsed_ms, cache.hidpp_major, cache.hidpp_minor, cache.feature_1b04, cache.feature_version));
             }
 
-            // Wait for stop, link loss, or Modern Standby / S3 resume.
             auto& mon_state = monitor.state();
-            ResetEvent(mon_state.resume_event.get());
             while (!signaled(stop) && !transport.lost()) {
                 const bool confirmed = transport.link()->aep_confirmed.load(std::memory_order_acquire);
                 const DWORD wait_ms = confirmed ? INFINITE : waking_verify_ms;
-                const std::array handles{stop, transport.lost_event(), mon_state.resume_event.get()};
+                const std::array handles{
+                    stop,
+                    transport.lost_event(),
+                    transport.io_error_event(),
+                    mon_state.resume_event.get(),
+                    transport.reconnected_event(),
+                };
                 const auto wait_res = wait_any(handles, wait_ms);
 
-                if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_OBJECT_0 + 1) break;
-
-                const bool is_resume = (wait_res == WAIT_OBJECT_0 + 2);
-                if (is_resume) {
-                    // Let Windows finish waking the Bluetooth radio and coalesce back-to-back
-                    // PBT_APMRESUMEAUTOMATIC + WTS_SESSION_UNLOCK events into a single clean reset.
-                    wait_any(std::array{stop, transport.lost_event()}, resume_settle_ms);
-                    ResetEvent(mon_state.resume_event.get());
-                    if (signaled(stop) || transport.lost()) break;
-                    cache.needs_full_reset = true;
-                    log("System resumed or unlocked. Refreshing Bluetooth GATT session.");
+                if (wait_res == WAIT_OBJECT_0 ||
+                    wait_res == WAIT_OBJECT_0 + 1 ||
+                    wait_res == WAIT_OBJECT_0 + 2) {
                     break;
                 }
 
-                // Verify live divert state after unconfirmed raw-input wake.
+                if (wait_res == WAIT_OBJECT_0 + 3) {
+                    // Lid open, display on, Modern Standby resume, or session unlock:
+                    // coalesce back-to-back events briefly, then re-arm directly over kernel HID (~66 ms).
+                    wait_any(std::array{stop, transport.lost_event(), transport.io_error_event()}, resume_settle_ms);
+                    ResetEvent(mon_state.resume_event.get());
+                    if (signaled(stop) || transport.lost()) break;
+                    try {
+                        const auto rt0 = GetTickCount64();
+                        ReportingPlan rearm_plan(cache.baseline);
+                        transport.set_button_handler(feature, log);
+                        arm_all(transport, feature, rearm_plan, stop, /*verify_readback=*/true, reply_ms_fast);
+                        log(std::format("Rearmed after lid/resume/unlock ({} ms).", GetTickCount64() - rt0));
+                    } catch (const TransportError& ex) {
+                        if (!transport.lost()) {
+                            log(std::format("Rearm after resume failed ({}). Reopening HID handle.", ex.what()));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+
+                if (wait_res == WAIT_OBJECT_0 + 4) {
+                    ResetEvent(transport.reconnected_event());
+                    if (signaled(stop) || transport.lost()) break;
+                    try {
+                        const auto rt0 = GetTickCount64();
+                        ReportingPlan rearm_plan(cache.baseline);
+                        transport.set_button_handler(feature, log);
+                        arm_all(transport, feature, rearm_plan, stop, /*verify_readback=*/false, reply_ms_fast);
+                        log(std::format("Rearmed after 0x1D4B wireless reconnect ({} ms).", GetTickCount64() - rt0));
+                    } catch (const TransportError& ex) {
+                        if (!transport.lost()) {
+                            log(std::format("Rearm after 0x1D4B failed ({}). Reopening HID handle.", ex.what()));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+
+                // Timeout on unconfirmed Raw Input wake: verify divert is live.
                 if (signaled(stop) || transport.lost()) break;
                 try {
-                    const auto check = read_reporting(transport, feature, back, reply_ms_fast, /*allow_no_response=*/false);
+                    const auto check = read_reporting(transport, feature, back, reply_ms_fast);
                     if (!check.diverted()) {
-                        log("M720 divert state cleared. Rearming.");
-                        break;
+                        ReportingPlan rearm_plan(cache.baseline);
+                        transport.set_button_handler(feature, log);
+                        arm_all(transport, feature, rearm_plan, stop, /*verify_readback=*/true, reply_ms_fast);
+                        log("M720 divert cleared; rearmed over HID.");
                     }
                     if (!confirmed && mon_state.is_address_online(transport.link()->address)) {
                         transport.link()->aep_confirmed.store(true, std::memory_order_release);
                     }
                 } catch (const TransportError& ex) {
                     if (!transport.lost()) {
-                        cache.needs_full_reset = true;
                         log(std::format("M720 health check failed ({}). Reconnecting.", ex.what()));
                     }
                     break;
@@ -1359,57 +1298,28 @@ void mapped_session(Transport& transport, Monitor& monitor, DeviceCache& cache,
     ResetEvent(active);
     transport.clear_handlers();
 
-    // Only restore button reporting and CCCD on explicit graceful stop while still connected.
-    // During disconnects or transient errors, attempting restore on a dying BLE link causes
-    // multi-second hangs and spurious failures.
     if (signaled(stop) && !transport.lost()) {
         bool restore_failed = false;
         while (plan && plan->has_to_restore() && !transport.lost()) {
             const auto state = plan->next_to_restore();
             try {
-                set_divert(transport, feature, state, state.diverted(),
-                           /*verify_readback=*/true, reply_ms_cold, /*allow_no_response=*/false);
+                set_divert(transport, feature, state, state.diverted(), /*verify_readback=*/true, reply_ms_cold);
             } catch (const TransportError& ex) {
                 if (transport.lost()) break;
                 restore_failed = true;
                 log(std::format("Could not restore CID 0x{:04X}: {}", state.cid, ex.what()));
             }
         }
-        try {
-            transport.restore_notifications();
-        } catch (const TransportError& ex) {
-            if (!transport.lost()) {
-                restore_failed = true;
-                log(ex.what());
-            }
-        }
-        if (restore_failed) throw RestoreError("Bluetooth reporting restoration was incomplete.");
+        if (restore_failed) throw RestoreError("HID++ reporting restoration was incomplete.");
     }
 
     if (failure && !transport.lost() && !signaled(stop)) std::rethrow_exception(failure);
 }
 
-void diagnostic_session(Transport& transport, const std::function<void()>& operation) {
-    std::exception_ptr failure;
-    try {
-        transport.ensure_notifications(nullptr, nullptr, false);
-        operation();
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    transport.clear_handlers();
-    try {
-        transport.restore_notifications();
-    } catch (const TransportError& ex) {
-        throw RestoreError(std::format("Could not restore diagnostic GATT notification settings: {}", ex.what()));
-    }
-    if (failure) std::rethrow_exception(failure);
-}
-
 } // namespace
 
 void run_mapper(HANDLE stop, HANDLE active, HANDLE waiting, const Log& log) {
-    log("Waiting for the M720 over Bluetooth.");
+    log("Waiting for the M720 over Bluetooth HID (0xFF43).");
     std::unordered_map<std::wstring, DeviceCache> cache;
 
     while (!signaled(stop)) {
@@ -1421,6 +1331,9 @@ void run_mapper(HANDLE stop, HANDLE active, HANDLE waiting, const Log& log) {
             unsigned waking_failures = 0;
 
             while (!signaled(stop) && !state.is_stopped()) {
+                if (signaled(state.resume_event.get())) {
+                    ResetEvent(state.resume_event.get());
+                }
                 bool candidate_online = false;
                 std::wstring last_attempt_address;
                 try {
@@ -1439,7 +1352,6 @@ void run_mapper(HANDLE stop, HANDLE active, HANDLE waiting, const Log& log) {
                             backoff.reset();
                             continue;
                         }
-                        // Health check requested immediate re-arm or session ended cleanly.
                         state.clear_waking(address);
                         last_error.clear();
                         continue;
@@ -1449,7 +1361,6 @@ void run_mapper(HANDLE stop, HANDLE active, HANDLE waiting, const Log& log) {
                     log("M720 restore warning during reconnect. Continuing.");
                 } catch (const TransportError& ex) {
                     if (signaled(stop)) break;
-                    if (!last_attempt_address.empty()) cache[last_attempt_address].needs_full_reset = true;
                     if (last_error != ex.what()) {
                         last_error = ex.what();
                         log(std::format("M720: {} Retrying.", last_error));
@@ -1505,81 +1416,56 @@ void run_mapper(HANDLE stop, HANDLE active, HANDLE waiting, const Log& log) {
 }
 
 void diagnose(const Log& log) {
-    log("M720 Bluetooth GATT diagnostic (read-only).");
-    unsigned found = 0;
-    for (const auto& path : candidate_paths()) {
-        auto device = open_device(path);
-        if (!device) continue;
-        auto characteristic = find_characteristic(device.get());
-        if (!characteristic) continue;
-        ++found;
+    log("M720 HID++ over HOGP diagnostic (read-only).");
+    const auto endpoints = find_hidpp_endpoints();
+    if (endpoints.empty()) throw TransportError("M720 HID++ collection (PID B015, UsagePage 0xFF43) was not found.");
+    for (const auto& ep : endpoints) {
         log(std::format(
-            "Logitech service and characteristic found (value handle 0x{:04X}, W={}, WNoResp={}, Notify={}).",
-            characteristic->CharacteristicValueHandle,
-            characteristic->IsWritable ? 1 : 0,
-            characteristic->IsWritableWithoutResponse ? 1 : 0,
-            characteristic->IsNotifiable ? 1 : 0));
-        USHORT required{};
-        auto buffer = aligned_storage(516);
-        auto* value = reinterpret_cast<PBTH_LE_GATT_CHARACTERISTIC_VALUE>(buffer.data());
-        const auto result = BluetoothGATTGetCharacteristicValue(
-            device.get(), &*characteristic, 516, value, &required, BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_DEVICE);
-        if (result == S_OK && value->DataSize <= 512) {
-            const auto* bytes = reinterpret_cast<const Byte*>(buffer.data()) +
-                                offsetof(BTH_LE_GATT_CHARACTERISTIC_VALUE, Data);
-            std::string output("  Value:");
-            for (ULONG i = 0; i < value->DataSize; ++i) output += std::format(" {:02X}", bytes[i]);
-            log(output);
-        } else {
-            log(std::format("  Characteristic read result: 0x{:08X}", static_cast<unsigned>(result)));
+            "HID++ endpoint found: UP=0x{:04X}, Usage=0x{:04X}, in={}B, out={}B.",
+            ep.usage_page, ep.usage, ep.input_len, ep.output_len));
+        auto device = open_hid_overlapped(ep.path);
+        if (!device) {
+            log(std::format("  Open failed (Win32 error {}).", GetLastError()));
+            continue;
+        }
+        HidTransport transport(std::move(device), nullptr, ep.path);
+        const auto info = read_feature(transport);
+        log(std::format("  HID++ {}.{}, 0x1B04@0x{:02X} v{}, 0x1D4B@0x{:02X}",
+            info.hidpp_major, info.hidpp_minor, info.feature_1b04, info.feature_version, info.feature_1d4b));
+        for (const auto& state : read_snapshot(transport, info.feature_1b04)) {
+            log(std::format("  CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
         }
     }
-    if (!found) throw TransportError("M720 Bluetooth PID B015 GATT service was not found.");
 }
 
 void probe(const Log& log) {
     auto transport = connect_device(nullptr, nullptr);
-    if (!transport) throw TransportError("M720 Bluetooth PID B015 GATT service was not found.");
-    diagnostic_session(*transport, [&] {
-        FeatureInfo info{};
-        try {
-            info = read_feature(*transport, /*allow_no_response=*/false);
-        } catch (const TransportError&) {
-            transport->ensure_notifications(nullptr, nullptr, /*force_write=*/true);
-            info = read_feature(*transport, /*allow_no_response=*/false);
-        }
-        log(std::format("HID++ {}.{}", info.hidpp_major, info.hidpp_minor));
-        log(std::format("0x1B04: index 0x{:02X}, version {}", info.feature_index, info.feature_version));
-        for (const auto& state : read_snapshot(*transport, info.feature_index, /*allow_no_response=*/false)) {
-            log(std::format("CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
-        }
-    });
+    if (!transport) throw TransportError("M720 HID++ collection (PID B015, UsagePage 0xFF43) was not found.");
+    const auto info = read_feature(*transport);
+    log(std::format("HID++ {}.{}", info.hidpp_major, info.hidpp_minor));
+    log(std::format("0x1B04: index 0x{:02X}, version {}", info.feature_1b04, info.feature_version));
+    for (const auto& state : read_snapshot(*transport, info.feature_1b04)) {
+        log(std::format("CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
+    }
 }
 
 void listen(std::chrono::seconds duration, const Log& log) {
     auto transport = connect_device(nullptr, nullptr);
-    if (!transport) throw TransportError("M720 Bluetooth PID B015 GATT service was not found.");
-    diagnostic_session(*transport, [&] {
-        FeatureInfo info{};
-        try {
-            info = read_feature(*transport, /*allow_no_response=*/false);
-        } catch (const TransportError&) {
-            transport->ensure_notifications(nullptr, nullptr, /*force_write=*/true);
-            info = read_feature(*transport, /*allow_no_response=*/false);
+    if (!transport) throw TransportError("M720 HID++ collection (PID B015, UsagePage 0xFF43) was not found.");
+    const auto info = read_feature(*transport);
+    log(std::format("HID++ {}.{}", info.hidpp_major, info.hidpp_minor));
+    log(std::format("0x1B04: index 0x{:02X}, version {}", info.feature_1b04, info.feature_version));
+    for (const auto& state : read_snapshot(*transport, info.feature_1b04)) {
+        log(std::format("CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
+    }
+    transport->set_raw_listener([buttons = Buttons(info.feature_1b04), &log](const Packet& packet) mutable {
+        for (const auto cid : buttons.update(packet)) {
+            if (cid) log(std::format("Pressed CID 0x{:04X}", cid));
         }
-        log(std::format("HID++ {}.{}", info.hidpp_major, info.hidpp_minor));
-        log(std::format("0x1B04: index 0x{:02X}, version {}", info.feature_index, info.feature_version));
-        for (const auto& state : read_snapshot(*transport, info.feature_index, /*allow_no_response=*/false)) {
-            log(std::format("CID 0x{:04X}: flags=0x{:02X}, remap=0x{:04X}", state.cid, state.flags, state.remap));
-        }
-        transport->set_raw_listener([buttons = Buttons(info.feature_index), &log](const Packet& packet) mutable {
-            for (const auto cid : buttons.update(packet)) {
-                if (cid) log(std::format("Pressed CID 0x{:04X}", cid));
-            }
-        });
-        log(std::format("Listening for {} seconds. Only already-diverted buttons can appear.", duration.count()));
-        Sleep(static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()));
     });
+    log(std::format("Listening for {} seconds on HID++ (0xFF43). Only already-diverted buttons can appear.", duration.count()));
+    Sleep(static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()));
+    transport->clear_handlers();
 }
 
 } // namespace m720

@@ -10,6 +10,10 @@ namespace m720::hidpp {
 using Byte = std::uint8_t;
 using Cid = std::uint16_t;
 using Packet = std::array<Byte, 18>;
+using HidReport = std::array<Byte, 20>;
+
+inline constexpr Byte long_report_id = 0x11;
+inline constexpr Byte ble_device_index = 0xFF;
 inline constexpr Cid back = 0x0053;
 inline constexpr Cid forward = 0x0056;
 inline constexpr Cid thumb = 0x00D0;
@@ -23,6 +27,25 @@ constexpr Packet request(Byte feature, Byte function, Byte software_id, std::spa
     Packet packet{feature, address(function, software_id)};
     for (std::size_t i = 0; i < parameters.size() && i < packet.size() - 2; ++i) packet[i + 2] = parameters[i];
     return packet;
+}
+
+constexpr HidReport to_hid_report(const Packet& packet, Byte device_index = ble_device_index) {
+    HidReport report{};
+    report[0] = long_report_id;
+    report[1] = device_index;
+    for (std::size_t i = 0; i < packet.size(); ++i) report[i + 2] = packet[i];
+    return report;
+}
+
+constexpr bool from_hid_report(std::span<const Byte> report, Packet& out) {
+    if (report.size() < HidReport{}.size() || report[0] != long_report_id) return false;
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = report[i + 2];
+    return true;
+}
+
+constexpr bool is_wireless_reconnect(const Packet& packet, Byte feature_1d4b) {
+    // HID++ 2.0 0x1D4B (Wireless Device Status) event 0: byte 2 == 1 means reconnection.
+    return feature_1d4b != 0 && packet[0] == feature_1d4b && packet[1] == 0x00 && packet[2] == 0x01;
 }
 
 constexpr std::array<Byte, 5> set_reporting_params(Cid cid, bool divert) {
@@ -78,7 +101,7 @@ private:
     std::size_t attempted_{};
 };
 
-// Adaptive retry schedule for transient Bluetooth GATT bring-up races.
+// Adaptive retry schedule for transient HID/BLE bring-up races.
 class RetryBackoff {
 public:
     static constexpr std::array<std::uint32_t, 6> delays_ms{50, 100, 150, 250, 500, 1000};
