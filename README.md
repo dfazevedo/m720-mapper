@@ -41,30 +41,31 @@ To stop and remove it cleanly:
 .\M720Mapper.exe --status    # Check session status (0=active, 1=waiting, 3=stopped, 4=initializing, 2=error)
 .\M720Mapper.exe --stop      # Restore button reporting and stop gracefully
 .\M720Mapper.exe --run       # Run in foreground and echo logs
-.\M720Mapper.exe --diagnose  # Read-only GATT characteristic check
+.\M720Mapper.exe --diagnose  # Read-only HID++ (0xFF43) interface check
 .\M720Mapper.exe --probe     # Query HID++ version and button reporting state
 .\M720Mapper.exe --listen 30 # Log already-diverted button presses (1-120s)
 ```
 
 Logs are written to `%LOCALAPPDATA%\M720Mapper\Mapper.log` (1 MiB cap with `.1` rotation).
 
-## How v3 works
+## How v4 works
 
-- **Pure Win32 (zero WinRT, zero COM projections, zero SetupAPI, zero Shell32):** uses `cfgmgr32.dll` (`DevCreateObjectQuery`, `CM_Get_Device_Interface_ListW`, `CM_Register_Notification`), `BluetoothApis.dll`, `PowrProf.dll`, `User32.dll`, and `Advapi32.dll` with static CRT linking.
-- **Fast Easy-Switch reconnect (~200 ms after BLE link):** caches GATT path, characteristic, CCCD descriptor, HID++ feature index (`0x1B04`), and baseline snapshot per device address; wakes immediately on first BLE mouse packet via on-demand Raw Input (unregistered at 0% CPU while armed); uses `BLUETOOTH_GATT_FLAG_WRITE_WITHOUT_RESPONSE` and adaptive retry backoff (`50 → 100 → 150 → 250 → 500 → 1000 ms`).
-  - *Note on M720 hardware:* the M720's `0x1B04` divert flag is volatile in mouse RAM and clears on every Easy-Switch channel change, so a click sent during the ~200 ms BLE GATT re-arm window still triggers the mouse's factory default.
-- **Modern Standby / S3 recovery:** subscribes to `PowerRegisterSuspendResumeNotification` and re-verifies/re-arms automatically after wake; transient Bluetooth/PnP errors never terminate the resident process.
-- **Corporate-ready:** single standalone `.exe`, non-elevated user-level execution, scan-coded `SendInput` events (`MapVirtualKeyW`) for compatibility with RDP/VDI/terminals. Note that Windows UIPI still blocks synthetic keystrokes sent from a non-elevated process to elevated (Administrator) windows.
+- **Kernel HOGP HID++ transport (`0xFF43 / 0x0202`, zero `BluetoothApis.dll`):** communicates directly with the M720's Windows kernel Bluetooth LE HID++ collection (`HidBthLE`, 20-byte HID++ 2.0 long reports via overlapped `ReadFile`/`WriteFile` and `hid.dll`) — the same transport used by Logi Options+. This eliminates the legacy vendor GATT (`00010001`) silent-notification freeze that occurred after lid close/open, Modern Standby, or Easy-Switch cycles.
+- **Pure Win32 (zero WinRT, zero COM projections, zero SetupAPI, zero Shell32):** uses `cfgmgr32.dll` (`DevCreateObjectQuery`, `CM_Get_Device_Interface_ListW`, `CM_Register_Notification`), `hid.dll`, `PowrProf.dll`, `Wtsapi32.dll`, `User32.dll`, and `Advapi32.dll` with static CRT linking.
+- **Fast Easy-Switch & lid/resume recovery:** caches the HID++ device path, `0x1B04` feature index, and baseline snapshot per BLE address; wakes immediately via on-demand Raw Input (0% CPU while armed), HID++ `0x1D4B` wireless reconnect notifications, `GUID_LIDSWITCH_STATE_CHANGE`, `GUID_CONSOLE_DISPLAY_STATE`, `PowerRegisterSuspendResumeNotification`, and `WTS_SESSION_UNLOCK`. Re-arms in **~125 ms** after lid open/resume and **~170 ms** on Easy-Switch.
+  - *Note on M720 hardware:* the M720's `0x1B04` divert flag is volatile in mouse RAM and clears on every Easy-Switch channel change, so a click sent during the ~170 ms re-arm window still triggers the mouse's factory default.
+- **Corporate-ready:** single standalone `.exe` (~472 KB), non-elevated user-level execution, scan-coded `SendInput` events (`MapVirtualKeyW`) for compatibility with RDP/VDI/terminals. Note that Windows UIPI still blocks synthetic keystrokes sent from a non-elevated process to elevated (Administrator) windows.
 
 ## Measured on Windows 11 x64
 
-| Metric | Legacy C# (v1) | Native WinRT (v2) | **Pure Win32 (v3)** |
-| --- | ---: | ---: | ---: |
-| Private committed memory | 31.76 MiB | 3.11 MiB | **~1.40 MiB** |
-| Working set (fresh start) | 46.09 MiB | 17.35 MiB | **~8.05 MiB** |
-| Loaded DLLs | — | 41 | **25** |
-| Open handles | 525 | 216 | **~143** |
-| Executable size | — | 565 KB | **~495 KB** |
+| Metric | Legacy C# (v1) | Native WinRT (v2) | Win32 GATT (v3) | **Win32 Kernel HID++ (v4)** |
+| --- | ---: | ---: | ---: | ---: |
+| Private committed memory | 31.76 MiB | 3.11 MiB | ~1.40 MiB | **~1.55 MiB** |
+| Working set (fresh start) | 46.09 MiB | 17.35 MiB | ~8.05 MiB | **~8.60 MiB** |
+| Loaded DLLs | — | 41 | 30 | **27** |
+| Open handles | 525 | 216 | ~150 | **~151** |
+| Cold / Easy-Switch / Lid re-arm | — | 1–3 s | ~200–1100 ms | **297 ms / 172 ms / 125 ms** |
+| Executable size | — | 565 KB | ~495 KB | **472 KB** |
 
 ## Build
 
