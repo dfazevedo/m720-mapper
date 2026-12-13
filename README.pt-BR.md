@@ -24,6 +24,12 @@ Baixe o `M720Mapper.exe` da última Release no GitHub e execute no Prompt de Com
 
 Esse comando copia o executável para `%LOCALAPPDATA%\M720Mapper`, registra a inicialização automática do usuário em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` e inicia o processo em segundo plano sem janela.
 
+Para atualizar automaticamente para a última Release do GitHub (baixa, valida SHA-256, encerra a instância atual, substitui o executável e reinicia):
+
+```powershell
+& "$env:LOCALAPPDATA\M720Mapper\M720Mapper.exe" --update
+```
+
 Para parar e remover tudo de forma limpa:
 
 ```powershell
@@ -35,15 +41,18 @@ Para parar e remover tudo de forma limpa:
 ## Comandos
 
 ```powershell
-.\M720Mapper.exe             # Executa oculto em segundo plano
-.\M720Mapper.exe --install   # Instala em %LOCALAPPDATA%\M720Mapper, ativa startup e inicia
-.\M720Mapper.exe --uninstall # Encerra, remove startup e apaga o executável instalado
-.\M720Mapper.exe --status    # Status na sessão (0=ativo, 1=aguardando, 3=parado, 4=iniciando, 2=erro)
-.\M720Mapper.exe --stop      # Restaura o reporting do mouse e encerra graciosamente
-.\M720Mapper.exe --run       # Executa em primeiro plano exibindo logs
-.\M720Mapper.exe --diagnose  # Diagnóstico somente leitura da interface HID++ (0xFF43)
-.\M720Mapper.exe --probe     # Consulta versão HID++ e estado dos botões
-.\M720Mapper.exe --listen 30 # Escuta botões já desviados (1-120s)
+.\M720Mapper.exe                  # Executa oculto em segundo plano
+.\M720Mapper.exe --install        # Instala em %LOCALAPPDATA%\M720Mapper, ativa startup e inicia
+.\M720Mapper.exe --update         # Atualiza direto da última Release no GitHub (valida SHA-256)
+.\M720Mapper.exe --update --force # Rebaixa e reinstala a última Release mesmo se já estiver atual
+.\M720Mapper.exe --uninstall      # Encerra, remove startup e apaga o executável instalado
+.\M720Mapper.exe --version        # Exibe a versão
+.\M720Mapper.exe --status         # Status na sessão (0=ativo, 1=aguardando, 3=parado, 4=iniciando, 2=erro)
+.\M720Mapper.exe --stop           # Restaura o reporting do mouse e encerra graciosamente
+.\M720Mapper.exe --run            # Executa em primeiro plano exibindo logs
+.\M720Mapper.exe --diagnose       # Diagnóstico somente leitura da interface HID++ (0xFF43)
+.\M720Mapper.exe --probe          # Consulta versão HID++ e estado dos botões
+.\M720Mapper.exe --listen 30      # Escuta botões já desviados (1-120s)
 ```
 
 O log fica em `%LOCALAPPDATA%\M720Mapper\Mapper.log` (limite de 1 MiB com rotação `.1`).

@@ -1,6 +1,8 @@
 #include "core.hpp"
 
+#include <bcrypt.h>
 #include <sddl.h>
+#include <winhttp.h>
 
 #include <array>
 #include <charconv>
@@ -12,7 +14,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+#ifndef M720_VERSION_STR
+#define M720_VERSION_STR "dev"
+#endif
 
 namespace {
 
@@ -223,6 +230,59 @@ UniqueHandle open_transport_mutex() {
     return result;
 }
 
+void cleanup_update_leftovers(const std::wstring& dir, bool retry_async) {
+    auto try_clean_once = [&]() -> bool {
+        bool any_locked = false;
+        const std::array<std::wstring, 2> patterns{
+            dir + L"\\M720Mapper.exe*.old",
+            dir + L"\\M720Mapper.update.exe",
+        };
+        for (const auto& pattern : patterns) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+            if (find == INVALID_HANDLE_VALUE) continue;
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                const std::wstring full = dir + L"\\" + fd.cFileName;
+                if (!DeleteFileW(full.c_str())) {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
+                        any_locked = true;
+                    }
+                }
+            } while (FindNextFileW(find, &fd));
+            FindClose(find);
+        }
+        return any_locked;
+    };
+
+    if (try_clean_once() && retry_async) {
+        // The short-lived --update CLI process may still be exiting; remove its renamed image once released.
+        std::thread([dir]() {
+            for (int i = 0; i < 20; ++i) {
+                Sleep(500);
+                bool any_locked = false;
+                const std::wstring pattern = dir + L"\\M720Mapper.exe*.old";
+                WIN32_FIND_DATAW fd{};
+                HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+                if (find == INVALID_HANDLE_VALUE) break;
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                    const std::wstring full = dir + L"\\" + fd.cFileName;
+                    if (!DeleteFileW(full.c_str())) {
+                        const DWORD err = GetLastError();
+                        if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
+                            any_locked = true;
+                        }
+                    }
+                } while (FindNextFileW(find, &fd));
+                FindClose(find);
+                if (!any_locked) break;
+            }
+        }).detach();
+    }
+}
+
 int resident(bool echo) {
     InstanceSecurity security;
     UniqueHandle instance(CreateMutexW(security.attributes(), FALSE, security.name(L"instance").c_str()));
@@ -233,7 +293,10 @@ int resident(bool echo) {
         return 0;
     }
 
-    FileLogger logger(app_directory(), L"Mapper.log", echo);
+    const auto dir = app_directory();
+    cleanup_update_leftovers(dir, true);
+
+    FileLogger logger(dir, L"Mapper.log", echo);
     const Log log = [&logger](std::string_view message) { logger.write(message); };
     auto transport = open_transport_mutex();
     const MutexLease transport_owner(transport.get());
@@ -352,32 +415,7 @@ bool paths_equal_ci(std::wstring_view a, std::wstring_view b) {
     return true;
 }
 
-int install_self() {
-    const auto dir = app_directory();
-    const auto dest = dir + L"\\M720Mapper.exe";
-    const auto src = current_executable_path();
-
-    // Gracefully stop any running instance in this session first.
-    const int stop_rc = status_or_stop(true);
-    if (stop_rc != 0) {
-        console("Could not stop existing M720 Mapper instance.", STD_ERROR_HANDLE);
-        return 2;
-    }
-    Sleep(250);
-
-    CreateDirectoryW(dir.c_str(), nullptr);
-    if (!paths_equal_ci(src, dest)) {
-        // Retry briefly in case the stopped process is still releasing its image mapping.
-        BOOL copied = FALSE;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            copied = CopyFileW(src.c_str(), dest.c_str(), FALSE);
-            if (copied) break;
-            Sleep(150);
-        }
-        check_bool(copied, "CopyFileW");
-    }
-
-    // Register per-user startup in HKCU Run (no admin privileges required).
+void register_startup(const std::wstring& dest) {
     HKEY key{};
     const LSTATUS open_res = RegCreateKeyExW(
         HKEY_CURRENT_USER, run_key_path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
@@ -389,8 +427,10 @@ int install_self() {
         static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
     if (set_res != ERROR_SUCCESS) throw_win32(static_cast<DWORD>(set_res), "RegSetValueExW");
+}
 
-    // Launch the installed resident process hidden.
+int launch_installed(const std::wstring& dest, const std::wstring& dir, std::string_view verb) {
+    const std::wstring quoted = L"\"" + dest + L"\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -410,27 +450,391 @@ int install_self() {
     CloseHandle(pi.hThread);
     UniqueHandle proc(pi.hProcess);
 
-    // Wait briefly until active (0) or waiting (1).
     const ULONGLONG deadline = GetTickCount64() + 15000;
     while (GetTickCount64() < deadline) {
         if (WaitForSingleObject(proc.get(), 200) == WAIT_OBJECT_0) {
-            console("Installed M720 Mapper exited unexpectedly. See Mapper.log.", STD_ERROR_HANDLE);
+            console(std::format("{} M720 Mapper exited unexpectedly. See Mapper.log.", verb), STD_ERROR_HANDLE);
             return 2;
         }
         InstanceSecurity security;
         auto active = open_ipc_event(security, L"active", SYNCHRONIZE);
         if (active && WaitForSingleObject(active.get(), 0) == WAIT_OBJECT_0) {
-            console(std::format("Installed and active at {} (PID {}). Startup enabled.", wide_to_utf8(dest), pi.dwProcessId));
+            console(std::format("{} and active at {} (PID {}). Startup enabled.", verb, wide_to_utf8(dest), pi.dwProcessId));
             return 0;
         }
         auto waiting = open_ipc_event(security, L"waiting", SYNCHRONIZE);
         if (waiting && WaitForSingleObject(waiting.get(), 0) == WAIT_OBJECT_0) {
-            console(std::format("Installed and waiting for M720 at {} (PID {}). Startup enabled.", wide_to_utf8(dest), pi.dwProcessId));
+            console(std::format("{} and waiting for M720 at {} (PID {}). Startup enabled.", verb, wide_to_utf8(dest), pi.dwProcessId));
             return 0;
         }
     }
-    console(std::format("Installed at {} (PID {}), still initializing. Startup enabled.", wide_to_utf8(dest), pi.dwProcessId));
+    console(std::format("{} at {} (PID {}), still initializing. Startup enabled.", verb, wide_to_utf8(dest), pi.dwProcessId));
     return 0;
+}
+
+int install_self() {
+    const auto dir = app_directory();
+    const auto dest = dir + L"\\M720Mapper.exe";
+    const auto src = current_executable_path();
+
+    // Gracefully stop any running instance in this session first.
+    const int stop_rc = status_or_stop(true);
+    if (stop_rc != 0) {
+        console("Could not stop existing M720 Mapper instance.", STD_ERROR_HANDLE);
+        return 2;
+    }
+    Sleep(250);
+
+    CreateDirectoryW(dir.c_str(), nullptr);
+    cleanup_update_leftovers(dir, false);
+    if (!paths_equal_ci(src, dest)) {
+        // Retry briefly in case the stopped process is still releasing its image mapping.
+        BOOL copied = FALSE;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            copied = CopyFileW(src.c_str(), dest.c_str(), FALSE);
+            if (copied) break;
+            Sleep(150);
+        }
+        check_bool(copied, "CopyFileW");
+    }
+
+    register_startup(dest);
+    return launch_installed(dest, dir, "Installed");
+}
+
+class DynamicLibrary {
+public:
+    explicit DynamicLibrary(const wchar_t* name) : module_(LoadLibraryW(name)) {
+        if (!module_) throw_win32(GetLastError(), std::format("LoadLibraryW({})", wide_to_utf8(name)));
+    }
+    ~DynamicLibrary() { if (module_) FreeLibrary(module_); }
+    DynamicLibrary(const DynamicLibrary&) = delete;
+    DynamicLibrary& operator=(const DynamicLibrary&) = delete;
+
+    template <typename Fn>
+    Fn load(const char* proc) const {
+        const FARPROC symbol = GetProcAddress(module_, proc);
+        if (!symbol) throw_win32(GetLastError(), std::format("GetProcAddress({})", proc));
+        return reinterpret_cast<Fn>(symbol);
+    }
+
+private:
+    HMODULE module_{};
+};
+
+std::string sha256_file_hex(const std::wstring& path) {
+    UniqueHandle file(CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!file) throw_win32(GetLastError(), "CreateFileW(sha256)");
+
+    const DynamicLibrary bcrypt(L"bcrypt.dll");
+    const auto open_alg = bcrypt.load<decltype(&::BCryptOpenAlgorithmProvider)>("BCryptOpenAlgorithmProvider");
+    const auto close_alg = bcrypt.load<decltype(&::BCryptCloseAlgorithmProvider)>("BCryptCloseAlgorithmProvider");
+    const auto create_hash = bcrypt.load<decltype(&::BCryptCreateHash)>("BCryptCreateHash");
+    const auto hash_data = bcrypt.load<decltype(&::BCryptHashData)>("BCryptHashData");
+    const auto finish_hash = bcrypt.load<decltype(&::BCryptFinishHash)>("BCryptFinishHash");
+    const auto destroy_hash = bcrypt.load<decltype(&::BCryptDestroyHash)>("BCryptDestroyHash");
+
+    BCRYPT_ALG_HANDLE alg{};
+    NTSTATUS status = open_alg(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (status < 0) throw std::runtime_error(std::format("BCryptOpenAlgorithmProvider failed (0x{:08X}).", static_cast<std::uint32_t>(status)));
+    struct AlgGuard {
+        BCRYPT_ALG_HANDLE h{};
+        decltype(&::BCryptCloseAlgorithmProvider) fn{};
+        ~AlgGuard() { if (h) fn(h, 0); }
+    } alg_guard{alg, close_alg};
+
+    BCRYPT_HASH_HANDLE hash{};
+    status = create_hash(alg, &hash, nullptr, 0, nullptr, 0, 0);
+    if (status < 0) throw std::runtime_error(std::format("BCryptCreateHash failed (0x{:08X}).", static_cast<std::uint32_t>(status)));
+    struct HashGuard {
+        BCRYPT_HASH_HANDLE h{};
+        decltype(&::BCryptDestroyHash) fn{};
+        ~HashGuard() { if (h) fn(h); }
+    } hash_guard{hash, destroy_hash};
+
+    std::vector<BYTE> buffer(65536);
+    for (;;) {
+        DWORD read{};
+        check_bool(ReadFile(file.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr), "ReadFile(sha256)");
+        if (read == 0) break;
+        status = hash_data(hash, buffer.data(), read, 0);
+        if (status < 0) throw std::runtime_error(std::format("BCryptHashData failed (0x{:08X}).", static_cast<std::uint32_t>(status)));
+    }
+
+    std::array<BYTE, 32> digest{};
+    status = finish_hash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
+    if (status < 0) throw std::runtime_error(std::format("BCryptFinishHash failed (0x{:08X}).", static_cast<std::uint32_t>(status)));
+
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (const BYTE b : digest) {
+        out.push_back(hex[b >> 4]);
+        out.push_back(hex[b & 0x0F]);
+    }
+    return out;
+}
+
+std::string parse_sha256_sums(std::string_view text, std::string_view target_filename) {
+    auto ascii_lower = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    auto is_hex = [](char c) -> bool {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
+    auto equals_ci = [&](std::string_view a, std::string_view b) -> bool {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+        }
+        return true;
+    };
+
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view line = text.substr(pos, end - pos);
+        pos = end + 1;
+
+        // Strip UTF-8 BOM if present on first line, plus CR and surrounding spaces.
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.remove_prefix(3);
+        }
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+        if (line.size() < 66) continue;
+
+        bool valid_hex = true;
+        for (std::size_t i = 0; i < 64; ++i) {
+            if (!is_hex(line[i])) {
+                valid_hex = false;
+                break;
+            }
+        }
+        if (!valid_hex || (line[64] != ' ' && line[64] != '\t')) continue;
+
+        std::string_view rest = line.substr(64);
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        if (!rest.empty() && rest.front() == '*') rest.remove_prefix(1);
+        if (!equals_ci(rest, target_filename)) continue;
+
+        std::string hash;
+        hash.reserve(64);
+        for (std::size_t i = 0; i < 64; ++i) hash.push_back(ascii_lower(line[i]));
+        return hash;
+    }
+    throw std::runtime_error(std::format("SHA256SUMS.txt did not contain a valid SHA-256 entry for {}.", target_filename));
+}
+
+struct WinHttpApi {
+    DynamicLibrary dll{L"winhttp.dll"};
+    decltype(&::WinHttpOpen) open = dll.load<decltype(&::WinHttpOpen)>("WinHttpOpen");
+    decltype(&::WinHttpSetTimeouts) set_timeouts = dll.load<decltype(&::WinHttpSetTimeouts)>("WinHttpSetTimeouts");
+    decltype(&::WinHttpSetOption) set_option = dll.load<decltype(&::WinHttpSetOption)>("WinHttpSetOption");
+    decltype(&::WinHttpConnect) connect = dll.load<decltype(&::WinHttpConnect)>("WinHttpConnect");
+    decltype(&::WinHttpOpenRequest) open_request = dll.load<decltype(&::WinHttpOpenRequest)>("WinHttpOpenRequest");
+    decltype(&::WinHttpSendRequest) send_request = dll.load<decltype(&::WinHttpSendRequest)>("WinHttpSendRequest");
+    decltype(&::WinHttpReceiveResponse) receive_response = dll.load<decltype(&::WinHttpReceiveResponse)>("WinHttpReceiveResponse");
+    decltype(&::WinHttpQueryHeaders) query_headers = dll.load<decltype(&::WinHttpQueryHeaders)>("WinHttpQueryHeaders");
+    decltype(&::WinHttpQueryDataAvailable) query_data = dll.load<decltype(&::WinHttpQueryDataAvailable)>("WinHttpQueryDataAvailable");
+    decltype(&::WinHttpReadData) read_data = dll.load<decltype(&::WinHttpReadData)>("WinHttpReadData");
+    decltype(&::WinHttpCloseHandle) close_handle = dll.load<decltype(&::WinHttpCloseHandle)>("WinHttpCloseHandle");
+};
+
+class WinHttpHandle {
+public:
+    WinHttpHandle(const WinHttpApi& api, HINTERNET handle) : api_(&api), handle_(handle) {}
+    ~WinHttpHandle() { if (handle_) api_->close_handle(handle_); }
+    WinHttpHandle(const WinHttpHandle&) = delete;
+    WinHttpHandle& operator=(const WinHttpHandle&) = delete;
+    HINTERNET get() const noexcept { return handle_; }
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+private:
+    const WinHttpApi* api_;
+    HINTERNET handle_{};
+};
+
+void https_get_stream(
+    const WinHttpApi& http,
+    HINTERNET session,
+    const wchar_t* host,
+    const wchar_t* path,
+    std::size_t max_bytes,
+    const std::function<void(const BYTE*, DWORD)>& on_chunk) {
+    WinHttpHandle connection(http, http.connect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection) throw_win32(GetLastError(), "WinHttpConnect");
+
+    WinHttpHandle request(http, http.open_request(
+        connection.get(), L"GET", path, nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    if (!request) throw_win32(GetLastError(), "WinHttpOpenRequest");
+
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    http.set_option(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+
+    check_bool(http.send_request(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0),
+        "WinHttpSendRequest");
+    check_bool(http.receive_response(request.get(), nullptr), "WinHttpReceiveResponse");
+
+    DWORD status_code{};
+    DWORD status_size = sizeof(status_code);
+    check_bool(http.query_headers(
+        request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size, WINHTTP_NO_HEADER_INDEX),
+        "WinHttpQueryHeaders");
+    if (status_code != 200) {
+        throw std::runtime_error(std::format("HTTP {} while fetching https://{}{}.",
+            status_code, wide_to_utf8(host), wide_to_utf8(path)));
+    }
+
+    std::size_t total{};
+    std::vector<BYTE> buffer(65536);
+    for (;;) {
+        DWORD available{};
+        check_bool(http.query_data(request.get(), &available), "WinHttpQueryDataAvailable");
+        if (available == 0) break;
+        const DWORD to_read = available < buffer.size() ? available : static_cast<DWORD>(buffer.size());
+        DWORD read{};
+        check_bool(http.read_data(request.get(), buffer.data(), to_read, &read), "WinHttpReadData");
+        if (read == 0) break;
+        total += read;
+        if (total > max_bytes) {
+            throw std::runtime_error(std::format("Response exceeded size limit ({} bytes).", max_bytes));
+        }
+        on_chunk(buffer.data(), read);
+    }
+}
+
+int update_self(bool force) {
+    constexpr wchar_t github_host[] = L"github.com";
+    constexpr wchar_t sums_path[] = L"/dfazevedo/m720-mapper/releases/latest/download/SHA256SUMS.txt";
+    constexpr wchar_t exe_path[] = L"/dfazevedo/m720-mapper/releases/latest/download/M720Mapper.exe";
+
+    const auto dir = app_directory();
+    const auto dest = dir + L"\\M720Mapper.exe";
+
+    console("Checking latest GitHub Release for M720 Mapper...");
+    WinHttpApi http;
+    const std::wstring agent = L"M720Mapper/" + utf8_to_wide(M720_VERSION_STR);
+    HINTERNET raw_session = http.open(
+        agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!raw_session) {
+        raw_session = http.open(
+            agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    WinHttpHandle session(http, raw_session);
+    if (!session) throw_win32(GetLastError(), "WinHttpOpen");
+    http.set_timeouts(session.get(), 10000, 10000, 15000, 30000);
+
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!http.set_option(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        http.set_option(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+    }
+#else
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    http.set_option(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+#endif
+
+    std::string sums_text;
+    https_get_stream(http, session.get(), github_host, sums_path, 65536,
+        [&](const BYTE* data, DWORD len) {
+            sums_text.append(reinterpret_cast<const char*>(data), len);
+        });
+    const std::string expected_hash = parse_sha256_sums(sums_text, "M720Mapper.exe");
+
+    if (!force && GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        const std::string installed_hash = sha256_file_hex(dest);
+        if (installed_hash == expected_hash) {
+            console(std::format("M720 Mapper is already up to date (SHA-256 {}...).", expected_hash.substr(0, 12)));
+            return 0;
+        }
+    }
+
+    CreateDirectoryW(dir.c_str(), nullptr);
+    cleanup_update_leftovers(dir, false);
+    const std::wstring temp_exe = dir + L"\\M720Mapper.update.exe";
+    struct TempFileGuard {
+        std::wstring path;
+        bool active{true};
+        ~TempFileGuard() { if (active) DeleteFileW(path.c_str()); }
+    } temp_guard{temp_exe};
+
+    console("Downloading latest M720Mapper.exe...");
+    {
+        UniqueHandle out(CreateFileW(
+            temp_exe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!out) throw_win32(GetLastError(), "CreateFileW(M720Mapper.update.exe)");
+        https_get_stream(http, session.get(), github_host, exe_path, 16 * 1024 * 1024,
+            [&](const BYTE* data, DWORD len) {
+                DWORD written{};
+                check_bool(WriteFile(out.get(), data, len, &written, nullptr), "WriteFile(M720Mapper.update.exe)");
+                if (written != len) throw std::runtime_error("Short write while saving downloaded update.");
+            });
+    }
+
+    const std::string actual_hash = sha256_file_hex(temp_exe);
+    if (actual_hash != expected_hash) {
+        throw std::runtime_error(std::format(
+            "SHA-256 verification failed (expected {}, got {}). Update aborted.",
+            expected_hash, actual_hash));
+    }
+    console(std::format("Verified SHA-256 ({}...). Replacing installed binary...", actual_hash.substr(0, 12)));
+
+    // Stop any running resident instance gracefully before swapping binaries.
+    const int stop_rc = status_or_stop(true);
+    if (stop_rc != 0) {
+        console("Could not stop existing M720 Mapper instance. Update aborted.", STD_ERROR_HANDLE);
+        return 2;
+    }
+    Sleep(250);
+
+    std::wstring backup_exe = dir + L"\\M720Mapper.exe.old";
+    if (GetFileAttributesW(backup_exe.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(backup_exe.c_str())) {
+        backup_exe = dir + L"\\M720Mapper.exe." + std::to_wstring(GetCurrentProcessId()) + L".old";
+    }
+
+    // Renaming a running .exe succeeds on NTFS even when --update is invoked from dest itself.
+    bool had_previous = false;
+    if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        BOOL moved_old = FALSE;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            moved_old = MoveFileExW(dest.c_str(), backup_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (moved_old) break;
+            if (GetLastError() == ERROR_FILE_NOT_FOUND) break;
+            Sleep(150);
+        }
+        if (moved_old) {
+            had_previous = true;
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+            throw_win32(GetLastError(), "MoveFileExW(backup old M720Mapper.exe)");
+        }
+    }
+
+    if (!MoveFileExW(temp_exe.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD move_err = GetLastError();
+        if (had_previous) {
+            MoveFileExW(backup_exe.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        throw_win32(move_err, "MoveFileExW(install new M720Mapper.exe)");
+    }
+    temp_guard.active = false;
+
+    if (had_previous) {
+        // Succeeds immediately if --update was run from outside %LOCALAPPDATA%\M720Mapper;
+        // otherwise the newly launched resident process deletes backup_exe as soon as we exit.
+        DeleteFileW(backup_exe.c_str());
+    }
+
+    register_startup(dest);
+    return launch_installed(dest, dir, "Updated");
 }
 
 int uninstall_self() {
@@ -460,21 +864,38 @@ int uninstall_self() {
 int cli(int argc, wchar_t** argv) {
     if (argc <= 1) return resident(false);
     const std::wstring_view command(argv[1]);
-    if (argc > (command == L"--listen" ? 3 : 2)) throw std::invalid_argument("Unexpected arguments. Use --help.");
+    const int max_args = (command == L"--listen" || command == L"--update") ? 3 : 2;
+    if (argc > max_args) throw std::invalid_argument("Unexpected arguments. Use --help.");
 
     if (command == L"--help") {
         console("M720Mapper.exe            Run hidden. Use --stop to stop.");
         console("M720Mapper.exe --install  Install to %LOCALAPPDATA%\\M720Mapper, enable startup, and start.");
+        console("M720Mapper.exe --update [--force]  Download latest GitHub Release, verify SHA-256, replace, and restart.");
         console("M720Mapper.exe --uninstall Stop, disable startup, and remove installed executable.");
+        console("M720Mapper.exe --version  Print version.");
         console("M720Mapper.exe --run      Run now and print log messages.");
         console("M720Mapper.exe --status   Show status for this user and session.");
         console("M720Mapper.exe --stop     Restore reporting and stop gracefully.");
-        console("M720Mapper.exe --diagnose Enumerate and read the GATT service.");
+        console("M720Mapper.exe --diagnose Enumerate and check the HID++ (0xFF43) interface.");
         console("M720Mapper.exe --probe    Query HID++ and button reporting.");
         console("M720Mapper.exe --listen [seconds]  Listen for already-diverted buttons (1-120, default 30).");
         return 0;
     }
+    if (command == L"--version") {
+        console(std::format("M720Mapper {}", M720_VERSION_STR));
+        return 0;
+    }
     if (command == L"--install") return install_self();
+    if (command == L"--update") {
+        bool force = false;
+        if (argc == 3) {
+            if (std::wstring_view(argv[2]) != L"--force") {
+                throw std::invalid_argument("Unknown --update option. Use --update or --update --force.");
+            }
+            force = true;
+        }
+        return update_self(force);
+    }
     if (command == L"--uninstall") return uninstall_self();
     if (command == L"--run") return resident(true);
     if (command == L"--status") return status_or_stop(false);

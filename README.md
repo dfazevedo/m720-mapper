@@ -24,6 +24,12 @@ Download `M720Mapper.exe` from the latest GitHub Release and run it from Command
 
 This copies `M720Mapper.exe` to `%LOCALAPPDATA%\M720Mapper`, registers per-user auto-start under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and launches it silently in the background.
 
+To self-update directly to the latest GitHub Release (downloads, verifies SHA-256, stops the running instance, swaps the binary, and restarts):
+
+```powershell
+& "$env:LOCALAPPDATA\M720Mapper\M720Mapper.exe" --update
+```
+
 To stop and remove it cleanly:
 
 ```powershell
@@ -35,15 +41,18 @@ To stop and remove it cleanly:
 ## Commands
 
 ```powershell
-.\M720Mapper.exe             # Run hidden in background
-.\M720Mapper.exe --install   # Install to %LOCALAPPDATA%\M720Mapper, enable startup, and start
-.\M720Mapper.exe --uninstall # Stop, disable startup, and remove installed binary
-.\M720Mapper.exe --status    # Check session status (0=active, 1=waiting, 3=stopped, 4=initializing, 2=error)
-.\M720Mapper.exe --stop      # Restore button reporting and stop gracefully
-.\M720Mapper.exe --run       # Run in foreground and echo logs
-.\M720Mapper.exe --diagnose  # Read-only HID++ (0xFF43) interface check
-.\M720Mapper.exe --probe     # Query HID++ version and button reporting state
-.\M720Mapper.exe --listen 30 # Log already-diverted button presses (1-120s)
+.\M720Mapper.exe                  # Run hidden in background
+.\M720Mapper.exe --install        # Install to %LOCALAPPDATA%\M720Mapper, enable startup, and start
+.\M720Mapper.exe --update         # Self-update from the latest GitHub Release (verifies SHA-256)
+.\M720Mapper.exe --update --force # Re-download and reinstall the latest release even if unchanged
+.\M720Mapper.exe --uninstall      # Stop, disable startup, and remove installed binary
+.\M720Mapper.exe --version        # Print version
+.\M720Mapper.exe --status         # Check session status (0=active, 1=waiting, 3=stopped, 4=initializing, 2=error)
+.\M720Mapper.exe --stop           # Restore button reporting and stop gracefully
+.\M720Mapper.exe --run            # Run in foreground and echo logs
+.\M720Mapper.exe --diagnose       # Read-only HID++ (0xFF43) interface check
+.\M720Mapper.exe --probe          # Query HID++ version and button reporting state
+.\M720Mapper.exe --listen 30      # Log already-diverted button presses (1-120s)
 ```
 
 Logs are written to `%LOCALAPPDATA%\M720Mapper\Mapper.log` (1 MiB cap with `.1` rotation).
